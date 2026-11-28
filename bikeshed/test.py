@@ -179,7 +179,7 @@ def run(
             total += 1
             start = time.perf_counter()
             consoleFh = io.StringIO()
-            with m.withMessageState(fh=consoleFh, printMode="plain") as _:
+            with m.newMessageState(fh=consoleFh, printMode="plain") as _:
                 doc = processTest(path, md)
                 testConsole = consoleFh.getvalue()
             testOutput = doc.serialize()
@@ -232,7 +232,7 @@ def rebase(
             testName = testNameForPath(path, testDir)
             pathProgress.text(testName)  # type: ignore
             start = time.perf_counter()
-            with m.withMessageState(fh=replaceExtension(path, ".console.txt"), printMode="plain") as _:
+            with m.newMessageState(fh=replaceExtension(path, ".console.txt"), printMode="plain") as _:
                 doc = processTest(path, md)
             with m.messagesSilent() as _:
                 doc.finish(newline="\n")
@@ -259,7 +259,7 @@ def processTest(
         doc = None
         doc = Spec(inputFilename=path, fileRequester=fileRequester, testing=True)
         if md is not None:
-            doc.mdCommandLine = md
+            doc.mdCommandLine = metadata.join(md)
         addTestMetadata(doc)
         doc.preprocess()
     except Exception as e:
@@ -289,10 +289,8 @@ def addTestMetadata(doc: t.SpecT) -> None:
     assert doc.mdCommandLine is not None
     doc.mdBaseline.addData("Boilerplate", "omit feedback-header, omit generator, omit document-revision")
     doc.mdBaseline.addData("Repository", "test/test")
-    _, md = metadata.parse(lines=doc.lines)
-    if "Date" not in md.manuallySetKeys:
-        doc.mdCommandLine.addData("Date", "1970-01-01")
-    if "Inline Github Issue" not in md.manuallySetKeys:
+    doc.mdBaseline.addData("Date", "1970-01-01")
+    if "Inline Github Issues" not in doc.mdCommandLine.manuallySetKeys:
         doc.mdCommandLine.addData("Inline Github Issues", "no")
 
 

@@ -1,14 +1,16 @@
 from . import result
+from .indents import IndentChecker
 from .main import (
     debugNodes,
     initialDocumentParse,
-    linesFromNodes,
     nodesFromHtml,
-    nodesFromStream,
-    parseLines,
     parseText,
     parseTitle,
     strFromNodes,
+)
+from .metadata import (
+    ExtractedMetadata,
+    extractMetadata,
 )
 from .nodes import (
     Comment,
@@ -22,17 +24,16 @@ from .nodes import (
     SafeText,
     SelfClosedTag,
     StartTag,
+    TagNodeT,
     Text,
-)
-from .parser import (
-    closeOpenElements,
-)
-from .simpleparser import (
-    parseDocument,
-    parseFragment,
+    isTag,
 )
 from .stream import (
     DEFAULT_PARSE_CONFIG,
     ParseConfig,
     Stream,
+)
+from .treebuilder import (
+    buildDocument,
+    buildFragment,
 )

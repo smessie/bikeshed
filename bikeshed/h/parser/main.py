@@ -1,26 +1,10 @@
-# pylint: skip-file
 from __future__ import annotations
 
-import enum
-import io
-import os
-import re
-
-from ... import constants, t
-from ... import messages as m
-from .nodes import (
-    Comment,
-    Doctype,
-    EndTag,
-    ParserNode,
-    RawElement,
-    RawText,
-    SafeText,
-    SelfClosedTag,
-    StartTag,
-    Text,
-)
-from .parser import POSSIBLE_NODE_START_CHARS, closeOpenElements, debugNode, nodesFromStream
+from ... import t
+from .blocks import parseBlockStream
+from .indents import IndentChecker
+from .nodes import ParserNode, RawText, StartTag, Text
+from .parser import closeOpenElements, debugNode, nodesFromStream
 from .stream import ParseConfig, Stream
 
 
@@ -30,101 +14,72 @@ def nodesFromHtml(
     startLine: int = 1,
     closeElements: bool = False,
     context: str | StartTag | t.ElementT | None = None,
+    *,
+    blockMarkdown: bool = False,
 ) -> t.Generator[ParserNode, None, None]:
-    s = Stream(data, startLine=startLine, config=config)
-    yield from nodesFromStream(s, 0)
+    """Parse `data` into a stream of `ParserNode`s, optionally running block Markdown and closing open elements."""
+    s = Stream(data, startLine=startLine, config=config, blockParser=parseBlockStream)
+    if blockMarkdown and config.markdownBlock:
+        yield from parseBlockStream(s)
+    else:
+        yield from nodesFromStream(s, 0)
     if closeElements:
         # FIXME: This start= value isn't accurate, but nodesFromStream
         # doesn't give stream offsets...
         yield from closeOpenElements(s, start=None, context=context)
+    if blockMarkdown and config.markdownBlock and data.endswith("\n"):
+        # parseBlockStream joins blocks with "\n" without a trailing newline; preserve one if the input ended with one.
+        yield RawText(text="\n")
 
 
 def initialDocumentParse(
     text: str,
     config: ParseConfig,
     startLine: int = 1,
+    indentChecker: IndentChecker | None = None,
+    metadataSpans: dict[int, int] | None = None,
 ) -> list[ParserNode]:
-    # Just do a document parse.
-    # * adds `bs-line-number` and `bs-parse-context` attributes, for error messages
-    # * converts any inline Bikeshed-isms into HTML (autolinks, markdown, etc)
-    # * blank out comments so they can't interfere with other passes
-    # * close any left-open elements, logging an error
-    # * check if there are any html/head/body elements and error
+    """Run the full single-pass document parse, expanding block/inline syntax, checking indentation, and closing tags."""
+    # Adds `bs-line-number` / `bs-parse-context` via the emitted StartTags,
+    # converts block Markdown (when enabled) and inline Bikeshed-isms into HTML,
+    # records mixed-indentation lints when `indentChecker` is provided,
+    # auto-skips pre-extracted metadata block spans (flagging any late metadata blocks as fatal errors),
+    # and logs errors for any elements left open at EOF.
 
-    s = Stream(text, startLine=startLine, config=config)
-    nodes = list(nodesFromStream(s, 0))
-    nodes.extend(closeOpenElements(s, start=None, context=None))
+    s = Stream(
+        text,
+        startLine=startLine,
+        config=config,
+        blockParser=parseBlockStream,
+        metadataSpans=metadataSpans,
+    )
+    if config.markdownBlock:
+        nodes = parseBlockStream(s, indentChecker=indentChecker)
+        nodes.extend(closeOpenElements(s, start=None, context=None))
+        if text.endswith("\n"):
+            nodes.append(RawText(text="\n"))
+    else:
+        nodes = list(nodesFromStream(s, 0))
+        if indentChecker is not None:
+            indentChecker.checkNodes(nodes)
+        nodes.extend(closeOpenElements(s, start=None, context=None))
+        if nodes:
+            nodes.append(RawText(text="\n"))
     return nodes
 
 
-def strFromNodes(nodes: t.Iterable[ParserNode], withIlcc: bool = False) -> t.EarlyParsedHtmlStr:
-    strs = []
-    ilcc = constants.incrementLineCountChar
-    dlcc = constants.decrementLineCountChar
-    for node in nodes:
-        if isinstance(node, Comment):
-            # Serialize comments as a standardized, recognizable sequence
-            # so Markdown processing can ignore them better.
-            strs.append(constants.bsComment)
-            if withIlcc:
-                strs.append(ilcc * node.data.count("\n"))
-            continue
-        if isinstance(node, RawText):
-            s = node.text
-            if withIlcc and node.hasLCCs:
-                diff = node.height - s.count("\n")
-                if diff > 0:
-                    s += ilcc * diff
-                elif diff < 0:
-                    s += dlcc * -diff
-            strs.append(s)
-            continue
-        s = str(node)
-        if withIlcc:
-            diff = node.height - s.count("\n")
-            if diff > 0:
-                s += ilcc * diff
-            elif diff < 0:
-                s += dlcc * -diff
-        strs.append(s)
-    return t.EarlyParsedHtmlStr("".join(strs))
-
-
-def linesFromNodes(nodes: t.Iterable[ParserNode]) -> list[t.EarlyParsedHtmlStr]:
-    return t.cast("list[t.EarlyParsedHtmlStr]", strFromNodes(nodes).split("\n"))
+def strFromNodes(nodes: t.Iterable[ParserNode]) -> str:
+    """Serialize an iterable of `ParserNode`s back into an HTML string."""
+    return "".join(str(node) for node in nodes)
 
 
 def debugNodes(nodes: t.Iterable[ParserNode]) -> list[ParserNode]:
+    """Print a debug representation of each node and return the materialized list."""
     nodes = list(nodes)
     print("=" * 50)  # noqa: T201
     for node in nodes:
         print(debugNode(node))  # noqa: T201
     return nodes
-
-
-def parseLines(
-    textLines: list[str],
-    config: ParseConfig,
-    context: str | StartTag | t.ElementT | None,
-    startLine: int = 1,
-    closeElements: bool = False,
-) -> list[t.EarlyParsedHtmlStr]:
-    # Runs a list of lines thru the parser,
-    # returning another list of lines.
-
-    if len(textLines) == 0:
-        return t.cast("list[t.EarlyParsedHtmlStr]", textLines)
-    endingWithNewline = textLines[0].endswith("\n")
-    if endingWithNewline:
-        text = "".join(textLines)
-    else:
-        text = "\n".join(textLines)
-    parsedNodes = list(nodesFromHtml(text, config, startLine=startLine, closeElements=closeElements, context=context))
-    parsedLines = linesFromNodes(parsedNodes)
-    if endingWithNewline:
-        parsedLines = [t.EarlyParsedHtmlStr(x + "\n") for x in parsedLines]
-
-    return parsedLines
 
 
 def parseText(
@@ -133,8 +88,8 @@ def parseText(
     context: str | StartTag | t.ElementT | None,
     startLine: int = 1,
     closeElements: bool = False,
-) -> t.EarlyParsedHtmlStr:
-    # Just runs the text thru the parser.
+) -> str:
+    """Parse `text` through the inline HTML/Bikeshed parser and return the serialized HTML string."""
     return strFromNodes(
         nodesFromHtml(text, config, startLine=startLine, closeElements=closeElements, context=context),
     )
@@ -145,8 +100,7 @@ def parseTitle(
     config: ParseConfig,
     context: str | StartTag | t.ElementT | None = None,
     startLine: int = 1,
-) -> t.EarlyParsedHtmlStr:
-    # Parses the text, but removes any tags from the content,
-    # as they'll just show up as literal text in <title>.
+) -> str:
+    """Parse `text` for a `<title>` element, stripping all tag nodes so only text remains."""
     nodes = nodesFromHtml(text, config, startLine=startLine, context=context)
     return strFromNodes(n for n in nodes if isinstance(n, Text))

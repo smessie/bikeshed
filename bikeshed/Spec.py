@@ -6,7 +6,6 @@ import dataclasses
 import glob
 import json
 import os
-import re
 import sys
 import time
 import urllib.parse
@@ -37,17 +36,14 @@ from . import (
     language,
     links,
     lint,
-    markdown,
     mdn,
     metadata,
     refs,
     retrieve,
-    shorthands,
     stylescript,
     t,
     wpt,
 )
-from . import line as l
 from . import messages as m
 
 if t.TYPE_CHECKING:
@@ -126,7 +122,7 @@ class Spec:
         else:
             self.dataFile = fileRequester
 
-        self.lines: list[l.Line] = []
+        self.nodes: list[h.ParserNode] = []
         self.valid = self.initializeState()
 
     def initializeState(self) -> bool:
@@ -141,6 +137,8 @@ class Spec:
         self.mdCommandLine: metadata.MetadataManager | None = metadata.MetadataManager()
         self.mdDefaults: metadata.MetadataManager | None = None
         self.mdOverridingDefaults: metadata.MetadataManager | None = None
+        self.metadataSpans: dict[int, int] | None = None
+        self.indentInfo: metadata.IndentInfo | None = None
 
         self.typeExpansions: dict[str, str | None] = {}
 
@@ -183,12 +181,18 @@ class Spec:
         # mdDefault is already set up
         # and cli() inited the mdCommandLine
 
-        # Get the md from the doc itself
-        # TODO: currently I just leave the node in,
-        #       I should do something about that
-        # TODO: Pure textual hack, no way to, say, put a block
-        #       in a markdown code span or an <xmp> to show off.
-        self.lines, self.mdDocument = metadata.parse(lines=inputContent.lines)
+        # Extract and parse metadata blocks near the start of the document.
+        extracted = h.extractMetadata(inputContent.content)
+        self.metadataSpans = extracted.spans
+        self.indentInfo = metadata.inferIndent(inputContent.content, excludeSpans=extracted.spans)
+        self.mdDocument = metadata.parse(inputContent.content, extracted=extracted)
+        if (
+            self.testing
+            and (self.mdCommandLine is None or "Date" not in self.mdCommandLine.manuallySetKeys)
+            and self.mdDocument.allData.get("Date")
+            and self.mdDocument.allData["Date"][-1] == "now"
+        ):
+            self.mdDocument.addData("Date", "1970-01-01")
 
         # Combine the data so far, and compute the doctype
         # (the other md sources need the doctype in order to be found)
@@ -231,17 +235,6 @@ class Spec:
         self.md.validate(doc=self)
         m.retroactivelyCheckErrorLevel()
 
-    def earlyParse(self, inputContent: InputSource.InputContent) -> list[l.Line]:
-        lines = inputContent.rawLines
-        if not self.md.markupShorthands.explicitFalse("markdown-blockquotes"):
-            lines = replaceMarkdownBlockquotes(inputContent.rawLines)
-        nodes = h.initialDocumentParse("".join(lines), h.ParseConfig.fromSpec(self))
-        if self.debugPrint == "early-parse":
-            h.debugNodes(nodes)
-        text = h.strFromNodes(nodes, withIlcc=True)
-        inputContent.rawLines = [x + "\n" for x in text.split("\n")]
-        return inputContent.lines
-
     def checkValidity(self) -> bool:
         return True
 
@@ -259,13 +252,27 @@ class Spec:
             self.initMetadata(self.inputContent)
             self.recordDependencies(self.inputSource)
 
-        with self.timer.phase("assembleDocument: earlyParse"):
-            self.lines = self.earlyParse(self.inputContent)
+        indentChecker: h.IndentChecker | None = None
+        if "mixed-indents" in self.md.complainAbout and self.indentInfo and self.indentInfo.char:
+            indentChecker = h.IndentChecker(
+                indentChar=self.indentInfo.char,
+                opaqueTags=h.DEFAULT_OPAQUE_ELEMENTS | frozenset(self.md.opaqueElements),
+            )
 
-        if "mixed-indents" in self.md.complainAbout:
-            if self.md.indentInfo and self.md.indentInfo.char:
-                with self.timer.phase("assembleDocument: mixedIndents"):
-                    checkForMixedIndents(self.lines, self.md.indentInfo)
+        with self.timer.phase("assembleDocument: initialDocumentParse"):
+            self.nodes = h.initialDocumentParse(
+                self.inputContent.content,
+                h.ParseConfig.fromSpec(self),
+                indentChecker=indentChecker,
+                metadataSpans=self.metadataSpans,
+            )
+        if self.debugPrint == "parse-nodes":
+            h.debugNodes(self.nodes)
+        elif self.debugPrint == "parsed-html":
+            print(h.strFromNodes(self.nodes))  # noqa: T201
+
+        if indentChecker is not None:
+            indentChecker.emit()
 
         with self.timer.phase("assembleDocument: loadExtensions"):
             extensions.load(self)
@@ -276,23 +283,12 @@ class Spec:
         with self.timer.phase("assembleDocument: initializeBiblio"):
             self.refs.initializeBiblio(doc=self)
 
-        # Deal with markdown
-        if self.debugPrint == "pre-md":
-            print("".join(x.text for x in self.lines))  # noqa: T201
-        if "markdown-block" in self.md.markupShorthands:
-            with self.timer.phase("assembleDocument: markdown"):
-                self.lines = markdown.parse(self.lines, markdown.MarkdownConfig.fromSpec(self))
-        if self.debugPrint == "post-md":
-            print("".join(x.text for x in self.lines))  # noqa: T201
-
-        # Convert to a single string of html now, for convenience.
-        self.html = "".join(x.text for x in self.lines)
         with self.timer.phase("assembleDocument: addHeaderFooter"):
             boilerplate.addHeaderFooter(self)
 
         # Build the document
-        with self.timer.phase("assembleDocument: parseDocument"):
-            self.document, self.head, self.body = h.parseDocument(self.html)
+        with self.timer.phase("assembleDocument: buildDocument"):
+            self.document, self.head, self.body = h.buildDocument(self.nodes)
         if self.debugPrint == "boilerplate":
             print(h.printNodeTree(self.document))  # noqa: T201
         with self.timer.phase("assembleDocument: transformDataBlocks"):
@@ -337,8 +333,6 @@ class Spec:
             admonitions.addNoteHeaders(self)
             boilerplate.removeUnwantedBoilerplate(self)
 
-        with self.timer.phase("processDocument: shorthands"):
-            shorthands.run(self)
         with self.timer.phase("processDocument: algorithms"):
             algorithms.addImplicitAlgorithms(self)
             datablocks.fixManualDefTables(self)
@@ -554,7 +548,7 @@ class Spec:
         m.say(unexportMsg)
 
     def isOpaqueElement(self, el: t.ElementT) -> bool:
-        if el.tag in ("pre", "xmp", "script", "style"):
+        if el.tag in h.DEFAULT_OPAQUE_ELEMENTS:
             return True
         if el.tag in self.md.opaqueElements:
             return True
@@ -650,78 +644,6 @@ def addDomintroStyles(doc: Spec) -> None:
         return
 
     doc.extraJC.addDomintro()
-
-
-def checkForMixedIndents(lines: t.Sequence[l.Line], info: metadata.IndentInfo) -> None:
-    badIndentChar = " " if info.char == "\t" else "\t"
-    inComment = False
-    for line in lines:
-        if not inComment and line.text.startswith("<!--"):
-            inComment = True
-        if inComment and "-->" in line.text:
-            inComment = False
-            continue
-        if inComment:
-            continue
-        if not line.text:
-            continue
-        if line.text.startswith(badIndentChar):
-            if info.char == " ":
-                m.lint("Line starts with tabs, but document is space-indented", lineNum=line.i)
-            else:
-                m.lint("Line starts with spaces, but document is tab-indented", lineNum=line.i)
-        if re.match(r"(\t+ +\t)|( +\t)", line.text):
-            m.lint("Line's indent contains tabs after spaces.", lineNum=line.i)
-
-
-def replaceMarkdownBlockquotes(lines: list[str]) -> list[str]:
-    # Does a slightly hacky fixup of Markdown blockquotes,
-    # so they'll pass thru the HTML parser more safely.
-
-    # * If `Markup Shorthands: markdown-blockquotes` is set off,
-    #   does nothing.
-    # * If it's *unset*, we warn you to set it one way or the other (but treat it as on).
-    # * If it's set to on, we make the replacements without a warning.
-
-    # If a line starts with any > characters (and whitespace), they're replaced by
-    # bqChar PUAs. These are then observed in a few spots in the HTML parser,
-    # and sometimes ignored (treated as whitespace).
-    # If they survive to the Markdown parser, they're treated equivalently to
-    # normal blockquote chars.
-
-    def startsBq(s: str) -> bool:
-        return bool(re.match(r"\s*>", s))
-
-    # Otherwise, it was explicitly set to on, so transform the lines.
-    i = 0
-    numLines = len(lines)
-    while True:
-        # Hit the end
-        if i >= numLines:
-            break
-        if not startsBq(lines[i]):
-            i += 1
-            continue
-        # If it's a *lone* blockquote line, leave it be.
-        # It might be the end of a tag, or a single > in an opaque element,
-        # which'll get caught safely by the HTML parser.
-        # If it is just one line of blockquote, it'll survive to the Markdown parser
-        # and get transformed there.
-        if (i + 1 < numLines and not startsBq(lines[i + 1])) or i + 1 == numLines:
-            i += 1
-            continue
-        # Otherwise there's at least two lines in a row, which is *very likely*
-        # to be a blockquote.
-        # Transform the > into bqChar, so the HTML parser can handle them more intelligently.
-        # If this happens to hit inside an opaque element, it'll be reversed back to >
-        # by smuggleDatablock().
-        while i < numLines and (match := re.match(r"([>\s]*)(.*)", lines[i], re.DOTALL)):
-            assert match is not None
-            prefix, rest = match.groups()
-            prefix = prefix.replace(">", constants.bqChar)
-            lines[i] = prefix + rest
-            i += 1
-    return lines
 
 
 def prepTR(doc: t.SpecT) -> None:

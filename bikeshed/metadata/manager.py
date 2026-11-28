@@ -10,13 +10,12 @@ from datetime import date, datetime, timedelta
 
 from isodate import Duration
 
-from .. import config, h, markdown, repository, t
+from .. import config, h, repository, t
 from .. import messages as m
 from ..translate import _t
 from . import keys, parsers
 
 if t.TYPE_CHECKING:
-    from ..line import Line
 
     class DurationT:
         pass
@@ -37,7 +36,6 @@ class MetadataManager:
 
     def __init__(self) -> None:
         self.hasMetadata: bool = False
-        self.indentInfo: IndentInfo | None = None
 
         # All metadata ever passed to .addData()
         self.allData: t.DefaultDict[str, list[str]] = defaultdict(list)
@@ -224,6 +222,9 @@ class MetadataManager:
 
         if self.displayShortname:
             self.shortname = self.displayShortname.lower()
+
+        if "Indent" not in self.manuallySetKeys and doc.indentInfo and doc.indentInfo.size:
+            self.indent = doc.indentInfo.size
 
         if self.dieOn:
             m.state.dieOn = self.dieOn
@@ -446,76 +447,58 @@ def parsedTextFromRawLines(lines: list[str], doc: t.SpecT, context: str) -> str:
     if len(lines) == 0:
         return ""
     lines = [line.rstrip() + "\n" for line in lines]
-    lines = t.cast("list[str]", h.parseLines(lines, h.ParseConfig.fromSpec(doc, context=context), context=context))
-    lines = markdown.parse(lines, markdown.MarkdownConfig.fromSpec(doc))
-    return "".join(lines)
+    nodes = h.nodesFromHtml(
+        "".join(lines),
+        h.ParseConfig.fromSpec(doc, context=context),
+        context=context,
+        blockMarkdown=True,
+    )
+    return h.strFromNodes(nodes)
 
 
-def parse(lines: t.Sequence[Line]) -> tuple[list[Line], MetadataManager]:
-    # Given HTML document text, in the form of an array of text lines,
-    # extracts all <pre class=metadata> lines and parses their contents.
-    # Returns the text lines, with the metadata-related lines removed,
-    # and a filled MetadataManager object
+def parse(text: str, *, extracted: h.ExtractedMetadata | None = None) -> MetadataManager:
+    # Extracts all <pre/xmp class=metadata> blocks near the start of the document
+    # using the HTML parser and parses their key: value lines.
+    # Returns a filled MetadataManager object.
+    if extracted is None:
+        extracted = h.extractMetadata(text)
 
-    newlines = []
-    inMetadata = False
-    lastKey = None
-    multilineVal = False
-    endTag = None
     md = MetadataManager()
-    for line in lines:
-        if not inMetadata and ("<pre" in line.text or "<xmp" in line.text) and "metadata" in line.text:
-            match = re.match(r"<(pre|xmp) [^>]*class=[^>]*metadata[^>]*>", line.text)
-            if match:
-                inMetadata = True
-                md.hasMetadata = True
-                if line.text.startswith("<pre"):
-                    endTag = r"</pre>\s*"
-                else:
-                    endTag = r"</xmp>\s*"
-                continue
-        if inMetadata and re.match(t.cast(str, endTag), line.text):
-            inMetadata = False
-            continue
-        if inMetadata:
+    for block in extracted.blocks:
+        md.hasMetadata = True
+        lastKey: str | None = None
+        multilineVal = False
+        startLine = block.startTag.endLine
+        for offset, lineText in enumerate(block.data.splitlines(keepends=True)):
+            lineNum = startLine + offset
             # Skip newlines except for multiline blocks
-            if line.text.strip() == "" and not multilineVal:
+            if lineText.strip() == "" and not multilineVal:
                 continue
-            if lastKey and (line.text.strip() == "" or re.match(r"\s+", line.text)):
+            if lastKey and (lineText.strip() == "" or re.match(r"\s+", lineText)):
                 # empty lines, or lines that start with 1+ spaces, continue previous key
-                md.addData(lastKey, line.text, lineNum=line.i)
+                md.addData(lastKey, lineText, lineNum=lineNum)
             else:
-                match = re.match(r"([^:]+):(.*)", line.text)
+                match = re.match(r"([^:]+):(.*)", lineText)
                 if match:
                     key = match[1].strip()
                     val = match[2].strip()
                     if key in keys.KNOWN_KEYS and keys.KNOWN_KEYS[key].multiline:
                         multilineVal = True
-                    elif key[0] == "!":
+                    elif key.startswith("!"):
                         multilineVal = True
                     else:
                         multilineVal = False
-                    md.addData(key, val, lineNum=line.i)
+                    md.addData(key, val, lineNum=lineNum)
                     lastKey = match[1]
                 else:
                     m.die(
-                        f"Incorrectly formatted metadata line:\n{line.text}",
-                        lineNum=line.i,
+                        f"Incorrectly formatted metadata line:\n{lineText}",
+                        lineNum=lineNum,
                     )
                     continue
-        elif "<h1" in line.text and md.title is None:
-            match = re.match(r"\s*<h1[^>]*>(.*?)</h1>", line.text)
-            if match:
-                title = match[1]
-                md.addData("Title", title, lineNum=line.i)
-            newlines.append(line)
-        else:
-            newlines.append(line)
-    indentInfo = inferIndent(newlines)
-    md.indentInfo = indentInfo
-    if "Indent" not in md.manuallySetKeys and indentInfo.size:
-        md.indent = indentInfo.size
-    return newlines, md
+    if extracted.h1Title is not None and md.title is None:
+        md.addData("Title", extracted.h1Title, lineNum=extracted.h1Line)
+    return md
 
 
 @dataclasses.dataclass
@@ -530,24 +513,34 @@ class IndentInfo:
         return (self.spaceLines + self.tabLines) < 20
 
 
-def inferIndent(lines: t.Sequence[Line]) -> IndentInfo:
+def inferIndent(text: str, excludeSpans: dict[int, int] | None = None) -> IndentInfo:
     # Infer what indent character the document is using.
     # If the document uses space indentation,
     # infer what the indent size is by seeing what % of indents
     # are divisible by various values.
     # A sufficiently short document, or one with too few indented lines,
     # will fail to infer anything.
+    if excludeSpans:
+        nonMetadataParts: list[str] = []
+        pos = 0
+        for spanStart, spanEnd in sorted(excludeSpans.items()):
+            nonMetadataParts.append(text[pos:spanStart])
+            pos = spanEnd
+        nonMetadataParts.append(text[pos:])
+        indentText = "".join(nonMetadataParts)
+    else:
+        indentText = text
     indentSizes: Counter[int] = Counter()
     info = IndentInfo()
-    for line in lines:
+    for line in indentText.splitlines():
         # Purposely require at least two spaces; I don't
         # auto-detect single-space indents. Get help.
 
-        spaceCount = spaceIndentFromLine(line.text)
+        spaceCount = spaceIndentFromLine(line)
         if spaceCount >= 2:
             indentSizes[spaceCount] += 1
             info.spaceLines += 1
-        elif line.text[0:1] == "\t":
+        elif line[0:1] == "\t":
             info.tabLines += 1
         else:
             info.neitherLines += 1
@@ -567,7 +560,7 @@ def inferIndent(lines: t.Sequence[Line]) -> IndentInfo:
     # Add some extra weight for being *exactly* the desired indent,
     # to counterbalance the fact that every 4-indent line
     # looks like a 2-indent line as well, etc.
-    if info.spaceLines >= 50:
+    if info.char == " " and info.spaceLines >= 50:
         evenDivisions: Counter[int] = Counter()
         for candidateIndent in range(8, 1, -1):
             for spaceCount, lineCount in indentSizes.items():
@@ -582,7 +575,7 @@ def inferIndent(lines: t.Sequence[Line]) -> IndentInfo:
 
 def spaceIndentFromLine(line: str) -> int:
     # Returns just the whitespace prefix of a line
-    if line[0] != " ":
+    if not line or line[0] != " ":
         return 0
     for i, ch in enumerate(line):
         if ch == " ":
@@ -714,8 +707,6 @@ def join(*sources: MetadataManager | None) -> MetadataManager:
     for mdsource in sources:
         if mdsource is None:
             continue
-        if mdsource.indentInfo:
-            md.indentInfo = mdsource.indentInfo
         for k in mdsource.manuallySetKeys:
             mdentry = keys.KNOWN_KEYS[k]
             md.addParsedData(k, getattr(mdsource, mdentry.attrName))

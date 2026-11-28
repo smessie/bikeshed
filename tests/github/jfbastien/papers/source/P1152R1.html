@@ -2095,7 +2095,7 @@ pre[highlight], pre.highlight {
    <p data-fill-with="logo"></p>
    <h1 class="no-ref p-name" id="title">P1152R1<br>Deprecating <code class="highlight" data-language="cpp">volatile</code></h1>
    <h2 class="heading no-num no-ref no-toc settled" id="profile-and-date"><span class="content">Published Proposal,
-    <time class="dt-updated" datetime="1970-01-01">1970-01-01</time></span></h2>
+    <time class="dt-updated" datetime="2019-01-20">2019-01-20</time></span></h2>
    <div data-fill-with="spec-metadata">
     <dl>
      <dt>This version:
@@ -2485,7 +2485,7 @@ declared to be a <code class="highlight" data-language="cpp">mutable</code> memb
   <code class="highlight" data-language="cpp">void</code> is equivalent to an empty parameter list. Except for this special case,
   a parameter shall not have type <em>cv</em> <code class="highlight" data-language="cpp">void</code>. 
      <ins> A parameter’s <em>declarator</em>
-  shall only allow <code class="highlight" data-language="cpp">const</code> as its <em>parameters-and-qualifiers</em>'s
+  shall only allow <code class="highlight" data-language="cpp">const</code> as its <em>parameters-and-qualifiers</em>’s
   <em>cv-qualifier-seq</em>. </ins>
      If the <em>parameter-declaration-clause</em> terminates
   with an ellipsis or a function parameter pack, the number of arguments shall
@@ -2705,7 +2705,9 @@ template&lt;size_t I, class T> class tuple_element&lt;I, const T>;
     <p>Tuple helper classes [<strong>tuple.helper</strong>]</p>
 <pre class="highlight" data-language="cpp"><code>template&lt;class T> class tuple_size&lt;const T>;
 <del>template&lt;class T> class tuple_size&lt;volatile T>;</del>
-<del>template&lt;class T> class tuple_size&lt;const volatile T>;</del></code></pre>
+<del>template&lt;class T> class tuple_size&lt;const volatile T>;</del>
+
+</code></pre>
     <p>Let <code class="highlight" data-language="cpp">TS</code> denote <code class="highlight" data-language="cpp">tuple_size&lt;T></code> of the <em>cv</em>-unqualified type <code class="highlight" data-language="cpp">T</code>. If the
   expression <code class="highlight" data-language="cpp">TS::value</code> is well-formed when treated as an unevaluated operand,
   then each of the three templates shall satisfy the <code class="highlight" data-language="cpp">TransformationTrait</code>
@@ -2729,7 +2731,9 @@ template&lt;size_t I, class T> class tuple_element&lt;I, const T>;
     </p>
 <pre class="highlight" data-language="cpp"><code>template&lt;size_t I, class T> class tuple_element&lt;I, const T>;
 <del>template&lt;size_t I, class T> class tuple_element&lt;I, volatile T>;</del>
-<del>template&lt;size_t I, class T> class tuple_element&lt;I, const volatile T>;</del></code></pre>
+<del>template&lt;size_t I, class T> class tuple_element&lt;I, const volatile T>;</del>
+
+</code></pre>
     <p>
      Let <code class="highlight" data-language="cpp">TE</code> denote <code class="highlight" data-language="cpp">tuple_element_t&lt;I, T></code> of the <em>cv</em>-unqualified type <code class="highlight" data-language="cpp">T</code>.
   Then 
@@ -2794,13 +2798,11 @@ template&lt;size_t I, class T> struct variant_alternative&lt;I, const T>;
     <p><em>Remark:</em> All specializations of <code class="highlight" data-language="cpp">variant_size</code> shall satisfy the
   <code class="highlight" data-language="cpp">UnaryTypeTrait</code> requirements with a base characteristic of
   <code class="highlight" data-language="cpp">integral_constant&lt;size_t, N></code> for some <code class="highlight" data-language="cpp">N</code>.</p>
-<pre class="highlight" data-language="cpp">
+<pre class="highlight" data-language="cpp">template&lt;class T> class variant_size&lt;const T>;
+<del>template&lt;class T> class variant_size&lt;volatile T>;</del>
+<del>template&lt;class T> class variant_size&lt;const volatile T>;</del>
 
-  template&lt;class T> class variant_size&lt;const T>;
-  <del>template&lt;class T> class variant_size&lt;volatile T>;</del>
-  <del>template&lt;class T> class variant_size&lt;const volatile T>;</del>
-
-  </pre>
+</pre>
     <p>
      Let <code class="highlight" data-language="cpp">VS</code> denote <code class="highlight" data-language="cpp">variant_size&lt;T></code> of the <em>cv</em>-unqualified type <code class="highlight" data-language="cpp">T</code>. Then 
      <del>each
@@ -2814,7 +2816,8 @@ template&lt;size_t I, class T> struct variant_alternative&lt;I, const T>;
 </code></pre>
 <pre class="highlight" data-language="cpp"><code>template&lt;size_t I, class T> class variant_alternative&lt;I, const T>;
 <del>template&lt;size_t I, class T> class variant_alternative&lt;I, volatile T>;</del>
-<del>template&lt;size_t I, class T> class variant_alternative&lt;I, const volatile T>;</del></code></pre>
+<del>template&lt;size_t I, class T> class variant_alternative&lt;I, const volatile T>;</del>
+</code></pre>
     <p>
      Let <code class="highlight" data-language="cpp">VA</code> denote <code class="highlight" data-language="cpp">variant_alternative&lt;I, T></code> of the <em>cv</em>-unqualified type <code class="highlight" data-language="cpp">T</code>.
   Then 
@@ -2929,7 +2932,7 @@ T operator <i>op</i>=(T operand) noexcept;
 <pre class="highlight" data-language="cpp"><code>T* fetch_<i>key</i>(ptrdiff_t operand, memory_order order = memory_order::seq_cst) volatile noexcept;
 T* fetch_<i>key</i>(ptrdiff_t operand, memory_order order = memory_order::seq_cst) noexcept;
 </code></pre>
-    <p><em>Requires:</em> T shall be an object type, otherwise the program is ill-formed. [ <em>Note:</em> Pointer arithmetic on \tcode{void<em>} or function pointers is ill-formed. —</em>end note* ]</p>
+    <p><em>Requires:</em> T shall be an object type, otherwise the program is ill-formed. [ <em>Note:</em> Pointer arithmetic on \tcode{void*} or function pointers is ill-formed. —<em>end note</em> ]</p>
     <p><em>Effects:</em> Atomically replaces the value pointed to by <code class="highlight" data-language="cpp">this</code> with the result of the computation applied to the value pointed to by <code class="highlight" data-language="cpp">this</code> and the given <code class="highlight" data-language="cpp">operand</code>. Memory is affected according to the value of <code class="highlight" data-language="cpp">order</code>. These operations are atomic read-modify-write operations.</p>
     <p><em>Returns:</em> Atomically, the value pointed to by <code class="highlight" data-language="cpp">this</code> immediately before the effects.</p>
     <ins><em>Remarks:</em> The <code class="highlight" data-language="cpp">volatile</code> overloads shall only participate in overload resolution when <code class="highlight" data-language="cpp">atomic&lt;T>::is_always:lock_free</code> is <code class="highlight" data-language="cpp">true</code>.</ins>

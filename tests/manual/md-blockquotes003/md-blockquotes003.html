@@ -431,7 +431,7 @@ dfn > a.self-link::before      { content: "#"; }
   </div>
   <div class="p-summary" data-fill-with="abstract">
    <h2 class="heading no-num no-ref no-toc settled" id="abstract"><span class="content">Abstract</span></h2>
-   <p>Blockquote processing happens *before* HTML parsing, but lone lines are fine.</p>
+   <p>Multi-line HTML tags whose closing > starts a line work both at top level and inside blockquotes.</p>
   </div>
   <div data-fill-with="at-risk"></div>
   <nav data-fill-with="table-of-contents" id="toc">
@@ -440,22 +440,11 @@ dfn > a.self-link::before      { content: "#"; }
   <main>
    <div> a lone tag is just fine, parsed as a tag
 </div>
-   <p>&lt;div foo=bar</p>
+   <div foo="bar"> and two of them in consecutive lines <span foo="bar"> also parse cleanly as HTML tags</span></div>
    <blockquote>
-    <p>but two of them in consecutive lines &lt;span foo=bar
-will trigger the blockquote parsing and break</p>
+    <div> a lone tag inside of a blockquote works</div>
    </blockquote>
    <blockquote>
-    <p>&lt;div</p>
-    <blockquote>
-     <p>a lone tag inside of a blockquote breaks</p>
-    </blockquote>
-   </blockquote>
-   <blockquote>
-    <p>&lt;div</p>
-    <blockquote>
-     <p>and so does&lt;span
-two in a row</p>
-    </blockquote>
+    <div>and so do <span>two in a row</span></div>
    </blockquote>
   </main>

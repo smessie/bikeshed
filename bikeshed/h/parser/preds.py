@@ -232,56 +232,21 @@ _ASCII_TAGNAME = _ASCII_ALPHANUM | frozenset("-._")
 _ASCII_ATTRNAME = _ASCII_TAGNAME | frozenset(":")
 WHITESPACE_CHARS = frozenset("\t\n\x0c ")
 _WHITESPACE_CPS = frozenset((0x9, 0xA, 0xC, 0x20))
-_NONCHARACTER_CPS = frozenset(
-    (
-        0xFFFE,
-        0xFFFF,
-        0x1FFFE,
-        0x1FFF,
-        0x2FFFE,
-        0x2FFFF,
-        0x3FFFE,
-        0x3FFFF,
-        0x4FFFE,
-        0x4FFFF,
-        0x5FFFE,
-        0x5FFFF,
-        0x6FFFE,
-        0x6FFFF,
-        0x7FFFE,
-        0x7FFFF,
-        0x8FFFE,
-        0x8FFFF,
-        0x9FFFE,
-        0x9FFFF,
-        0xAFFFE,
-        0xAFFFF,
-        0xBFFFE,
-        0xBFFFF,
-        0xCFFFE,
-        0xCFFFF,
-        0xDFFFE,
-        0xDFFFF,
-        0xEFFFE,
-        0xEFFFF,
-        0xFFFFE,
-        0xFFFFF,
-        0x10FFFE,
-        0x10FFFF,
-    ),
-)
 
 
 def isXMLishTagname(tagname: str) -> bool:
+    """Return True if `tagname` is a known SVG or MathML tag name (which allow `/>` self-closing)."""
     return tagname in xmlishTagnames
 
 
 def isTagnameChar(ch: str) -> bool:
+    """Return True if `ch` is a valid HTML/XML tag name character (following XML NameChar ranges for LXML)."""
     if ch in _ASCII_TAGNAME:
         return True
     if len(ch) != 1:
         return False
     cp = ord(ch)
+    # Non-ASCII ranges follow XML 1.0 NameStartChar / NameChar so output stays valid for LXML.
     if cp < 0xB7:
         return False
     if cp == 0xB7:
@@ -306,9 +271,10 @@ def isTagnameChar(ch: str) -> bool:
 
 
 def isAttrNameChar(ch: str) -> bool:
+    """Return True if `ch` is a valid XML attribute name character (stricter than HTML for LXML compatibility)."""
     # Technically, HTML is super forgiving of attr name chars, for some reason.
     # But since I eventually pass this into LXML, I need to abide by XML name rules,
-    # where attr names follow the same rules as tag names.
+    # where attr names follow the same rules as tag names (plus ":").
     # For example, <foo \=val> is valid in HTML, but not in XML.
     if ch in _ASCII_ATTRNAME:
         return True
@@ -322,42 +288,51 @@ def isAttrNameChar(ch: str) -> bool:
 
 
 def isASCII(ch: str) -> bool:
+    """Return True if `ch` is a single ASCII character (U+0000 to U+007F)."""
     if len(ch) != 1:
         return False
     return ord(ch) <= 127
 
 
 def isASCIIAlphanum(ch: str) -> bool:
+    """Return True if `ch` is an ASCII letter or digit."""
     return ch in _ASCII_ALPHANUM
 
 
 def isASCIIAlpha(ch: str) -> bool:
+    """Return True if `ch` is an ASCII letter (A-Z or a-z)."""
     return ch in _ASCII_ALPHA
 
 
 def isASCIILowerAlpha(ch: str) -> bool:
+    """Return True if `ch` is a lowercase ASCII letter (a-z)."""
     return ch in _ASCII_LOWER
 
 
 def isASCIIUpperAlpha(ch: str) -> bool:
+    """Return True if `ch` is an uppercase ASCII letter (A-Z)."""
     return ch in _ASCII_UPPER
 
 
 def isDigit(ch: str) -> bool:
+    """Return True if `ch` is an ASCII decimal digit (0-9)."""
     return ch in _DIGIT
 
 
 def isHexDigit(ch: str) -> bool:
+    """Return True if `ch` is an ASCII hexadecimal digit (0-9, a-f, A-F)."""
     return ch in _HEX_DIGIT
 
 
 def isWhitespace(ch: str | int) -> bool:
+    """Return True if `ch` (a character or code point) is HTML ASCII whitespace (tab, LF, FF, space)."""
     if isinstance(ch, str):
         return ch in WHITESPACE_CHARS
     return ch in _WHITESPACE_CPS
 
 
 def isControl(ch: str | int) -> bool:
+    """Return True if `ch` (a character or code point) is an HTML/Infra control character."""
     if isinstance(ch, str):
         if len(ch) != 1:
             return False
@@ -368,13 +343,14 @@ def isControl(ch: str | int) -> bool:
 
 
 def isNoncharacter(ch: str | int) -> bool:
+    """Return True if `ch` (a character or code point) is a Unicode noncharacter."""
     if isinstance(ch, str):
         if len(ch) != 1:
             return False
         cp = ord(ch)
     else:
         cp = ch
-    return 0xFDD0 <= cp <= 0xFDEF or cp in _NONCHARACTER_CPS
+    return 0xFDD0 <= cp <= 0xFDEF or (0 <= cp <= 0x10FFFF and (cp & 0xFFFE) == 0xFFFE)
 
 
 charRefs = {
