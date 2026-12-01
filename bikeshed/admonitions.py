@@ -1,11 +1,8 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
 from collections import namedtuple
-
-import requests
 
 from . import config, h, printjson, repository, t
 from . import messages as m
@@ -15,11 +12,13 @@ from .translate import _t
 def processIssuesAndExamples(doc: t.SpecT) -> None:
     # Add an auto-genned and stable-against-changes-elsewhere id to all issues and
     # examples, and link to remote issues if possible:
-    for el in h.findAll(".issue:not([id])", doc):
-        el.set("id", h.safeID(doc, "issue-" + h.hashContents(el)))
-    for el in h.findAll(".example:not([id])", doc):
-        el.set("id", h.safeID(doc, "example-" + h.hashContents(el)))
-    for el in h.findAll("[bs-remote-issue-id]", doc):
+    for el in h.findByClass(doc, "issue"):
+        if not el.hasAttr("id"):
+            el.set("id", h.safeID(doc, "issue-" + h.hashContents(el)))
+    for el in h.findByClass(doc, "example"):
+        if not el.hasAttr("id"):
+            el.set("id", h.safeID(doc, "example-" + h.hashContents(el)))
+    for el in h.findByBs(doc, "bs-remote-issue-id"):
         remoteIssueID = el.get("bs-remote-issue-id", "").strip()
         # Eventually need to support a way to trigger other repo url structures,
         # but defaulting to GH is fine for now.
@@ -60,12 +59,8 @@ def processIssuesAndExamples(doc: t.SpecT) -> None:
             if h.tagName(el) == "a":
                 el.set("href", remoteIssueURL)
             else:
-                h.appendChild(
-                    el,
-                    " ",
-                    h.E.a({"href": remoteIssueURL}, text),
-                )
-    h.fixupIDs(doc, h.findAll(".issue, .example", doc))
+                el.appendChild(" ", h.E.a({"href": remoteIssueURL}, text))
+    h.fixupIDs(doc, h.findByClass(doc, "issue", "example"))
 
 
 def inlineRemoteIssues(doc: t.SpecT) -> None:
@@ -81,11 +76,15 @@ def inlineRemoteIssues(doc: t.SpecT) -> None:
     # Collect all the inline issues in the document
     inlineIssues = []
     GitHubIssue = namedtuple("GitHubIssue", ["user", "repo", "num", "el"])
-    for el in h.findAll("[bs-inline-github]", doc):
+    for el in h.findByBs(doc, "bs-inline-github"):
         user, repo, num = el.get("bs-inline-github", "").split()
         inlineIssues.append(GitHubIssue(user, repo, num, el=el))
     if not inlineIssues:
         return
+
+    import logging  # noqa: PLC0415
+
+    import requests
 
     logging.captureWarnings(True)
 
@@ -171,29 +170,27 @@ def inlineRemoteIssues(doc: t.SpecT) -> None:
         # Put the issue data into the DOM
         el = issue.el
         data = responses[key]
-        h.clearContents(el)
+        el.clearContents()
         if doc.md.inlineGithubIssues == "title":
-            h.appendChild(
-                el,
+            el.appendChild(
                 h.E.a(
                     {"href": href, "class": "marker", "style": "text-transform:none"},
                     key,
                 ),
                 h.E.a({"href": href}, data["title"]),
             )
-            h.addClass(doc, el, "no-marker")
+            el.addClass("no-marker")
         else:
             elLine = h.approximateLineNumber(el)
             issueContext = f"GitHub issue {key}" + (f" (referenced on line {elLine})" if elLine else "")
-            h.appendChild(
-                el,
+            el.appendChild(
                 h.E.a(
                     {"href": href, "class": "marker"},
                     _t("Issue #{number} on GitHub: “{title}”").format(number=data["number"], title=data["title"]),
                 ),
                 *h.parseRawHTML(data["body_html"], context=issueContext),
             )
-            h.addClass(doc, el, "no-marker")
+            el.addClass("no-marker")
         if el.tag == "p":
             el.tag = "div"
     # Save the cache for later
@@ -207,13 +204,13 @@ def inlineRemoteIssues(doc: t.SpecT) -> None:
 
 def addNoteHeaders(doc: t.SpecT) -> None:
     # Finds <foo heading="bar"> and turns it into a marker-heading
-    for el in h.findAll("[bs-heading]", doc):
-        h.addClass(doc, el, "no-marker")
-        if h.hasClass(doc, el, "note"):
+    for el in h.findByBs(doc, "bs-heading"):
+        el.addClass("no-marker")
+        if el.hasClass("note"):
             preText = _t("NOTE: ")
-        elif h.hasClass(doc, el, "issue"):
+        elif el.hasClass("issue"):
             preText = _t("ISSUE: ")
-        elif h.hasClass(doc, el, "example"):
+        elif el.hasClass("example"):
             preText = _t("EXAMPLE: ")
         else:
             preText = ""
@@ -224,7 +221,7 @@ def addNoteHeaders(doc: t.SpecT) -> None:
             context="heading='' attribute",
             startLine=lineNum,
         )
-        h.prependChild(el, h.E.div({"class": "marker"}, preText, *parsedHeading))
+        el.prependChild(h.E.div({"class": "marker"}, preText, *parsedHeading))
 
 
 def lineNumberFromBsLineNumber(value: str | None) -> int:

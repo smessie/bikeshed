@@ -10,8 +10,10 @@ def addImplicitAlgorithms(doc: t.SpecT) -> None:
     # If a container has an empty `algorithm` attribute,
     # but it contains only a single `<dfn>`,
     # assume that the dfn is a description of the algorithm.
-    for el in h.findAll("[data-algorithm='']:not(h1):not(h2):not(h3):not(h4):not(h5):not(h6)", doc):
-        dfns = h.findAll("dfn", el)
+    for el in h.findByAttr(doc, "data-algorithm"):
+        if el.get("data-algorithm") != "" or el.tag in h.HEADING_ELEMENTS:
+            continue
+        dfns = h.findByTag(el, "dfn")
         if len(dfns) == 1:
             dfnName = h.firstLinkTextFromElement(dfns[0]) or ""
             el.set("data-algorithm", dfnName)
@@ -31,19 +33,20 @@ def addImplicitAlgorithms(doc: t.SpecT) -> None:
 
 
 def checkVarHygiene(doc: t.SpecT) -> None:
-    def isAlgo(el: t.ElementT) -> bool:
-        return el.get("data-algorithm") is not None
+    hasAlgorithms = bool(h.findByAttr(doc, "data-algorithm", ordered=False))
 
     def nearestAlgo(el: t.ElementT) -> t.ElementT | None:
         # Find the nearest "algorithm" container,
         # either an ancestor with [algorithm] or the nearest heading with same.
-        if isAlgo(el):
-            return el
-        ancestor = h.closestAncestor(el, isAlgo)
-        if ancestor is not None:
-            return ancestor
+        if not hasAlgorithms:
+            return None
+        cur: t.ElementT | None = el
+        while cur is not None:
+            if cur.attrs is not None and "data-algorithm" in cur.attrs:
+                return cur
+            cur = cur.parent
         for heading in h.relevantHeadings(el):
-            if isAlgo(heading):
+            if heading.attrs is not None and "data-algorithm" in heading.attrs:
                 return heading
             break
         return None
@@ -53,15 +56,19 @@ def checkVarHygiene(doc: t.SpecT) -> None:
         algo = nearestAlgo(el)
         if algo is None:
             return None
-        algoName = algo.get("data-algorithm")
-        algoFor = algo.get("data-algorithm-for")
+        attrs = algo.attrs
+        assert attrs is not None
+        algoName = attrs.get("data-algorithm")
+        algoFor = attrs.get("data-algorithm-for")
         return f"'{algoName}'" + (f" for {algoFor}" if algoFor else "")
 
     # Look for vars that only show up once. These are probably typos.
     varCounts: defaultdict[tuple[str, str | None], list[t.ElementT]] = defaultdict(list)
     atLeastOneAlgo = False
-    for el in h.findAll("var:not([bs-ignore])", doc):
-        var = h.foldWhitespace(h.textContent(el)).strip()
+    for el in h.findByTag(doc, "var"):
+        if el.bsIgnore:
+            continue
+        var = h.foldWhitespace(el.textContent()).strip()
         algo = algoName(el)
         varCounts[(var, algo)].append(el)
         if algo:
@@ -84,7 +91,7 @@ def checkVarHygiene(doc: t.SpecT) -> None:
         addVarClickHighlighting(doc)
 
     # Look for algorithms that show up twice; these are errors.
-    for algo, count in Counter(algoName(el) for el in h.findAll("[data-algorithm]", doc)).items():
+    for algo, count in Counter(algoName(el) for el in h.findByAttr(doc, "data-algorithm")).items():
         if count > 1:
             m.die(f"Multiple declarations of the {algo} algorithm.")
             return

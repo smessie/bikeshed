@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import difflib
+import enum
 import http.client
 import io
 import os
 import re
 import time
+import unittest
 
 import kdl
-from alive_progress import alive_it
+from alive_progress import alive_bar, alive_it
 
 from . import config, metadata, retrieve, t
 from . import messages as m
@@ -58,11 +61,21 @@ class TestMetadata:
         return any(normPath == p or normPath.startswith(p + "/") for p in self.networkTests)
 
 
+class TestGroup(enum.Flag):
+    """Bitflag enum selecting which test groups to run."""
+
+    NONE = 0
+    UNIT = enum.auto()
+    MANUAL = enum.auto()
+    INTEGRATION = enum.auto()
+    SPECS = MANUAL | INTEGRATION
+    ALL = UNIT | MANUAL | INTEGRATION
+
+
 @dataclasses.dataclass
 class TestFilter:
-    folders: list[str] | None = None
-    files: list[str] | None = None
-    manualOnly: bool = True
+    patterns: list[str] | None = None
+    groups: TestGroup = TestGroup.UNIT | TestGroup.MANUAL
     testDir: str | None = None
 
     @property
@@ -71,18 +84,26 @@ class TestFilter:
             return os.path.abspath(self.testDir)
         return defaultTestDir()
 
+    def matches(self, target: str) -> bool:
+        if not self.patterns:
+            return True
+        lowered = target.lower()
+        return any(pattern.lower() in lowered for pattern in self.patterns)
+
     @staticmethod
     def fromOptions(options: argparse.Namespace) -> TestFilter:
-        if options.manualOnly is not None:
-            manualOnly = options.manualOnly
-        elif options.folders or options.files or options.rebase:
-            manualOnly = False
-        else:
-            manualOnly = True
+        patterns = getattr(options, "filters", None) or None
+        groups: TestGroup = getattr(options, "groups", TestGroup.NONE) or TestGroup.NONE
+        if not groups:
+            if options.rebase:
+                groups = TestGroup.SPECS
+            elif patterns:
+                groups = TestGroup.ALL
+            else:
+                groups = TestGroup.UNIT | TestGroup.MANUAL
         return TestFilter(
-            folders=options.folders,
-            files=options.files,
-            manualOnly=manualOnly,
+            patterns=patterns,
+            groups=groups,
             testDir=getattr(options, "testDir", None),
         )
 
@@ -112,7 +133,6 @@ def findTestFiles(filters: TestFilter) -> t.Generator[str, None, None]:
 def allowedPath(filePath: str, filters: TestFilter) -> bool:
     extension = os.path.splitext(filePath)[1]
     pathSegs = splitPath(filePath)
-    fileName = pathSegs[-1]
 
     if extension not in TEST_FILE_EXTENSIONS:
         return False
@@ -121,24 +141,22 @@ def allowedPath(filePath: str, filters: TestFilter) -> bool:
         # support files for a manual test
         return False
 
-    if filters.manualOnly and pathSegs[0] != "manual":
+    isManual = pathSegs[0] == "manual"
+    if isManual and TestGroup.MANUAL not in filters.groups:
+        return False
+    if not isManual and TestGroup.INTEGRATION not in filters.groups:
         return False
 
-    if filters.folders:
-        if not any(folder in filePath for folder in filters.folders):
-            return False
-
-    if filters.files:
-        if not any(fileSubstring in fileName for fileSubstring in filters.files):
-            return False
+    if not filters.matches("/".join(pathSegs)):
+        return False
 
     return True
 
 
 def splitPath(path: str) -> list[str]:
     [head, tail] = os.path.split(path)
-    if head in ["", "/"]:
-        return [tail]
+    if head in ("", "/", path):
+        return [tail] if tail else []
     return [*splitPath(head), tail]
 
 
@@ -147,9 +165,10 @@ def splitPath(path: str) -> list[str]:
 def testNameForPath(path: str, testDir: str | None = None) -> str:
     if testDir is None:
         testDir = defaultTestDir()
-    prefix = testDir + os.sep
-    if path.startswith(prefix):
-        return path[len(prefix) :]
+    prefix = os.path.join(os.path.normpath(testDir), "")
+    normPath = os.path.normpath(path)
+    if normPath.startswith(prefix):
+        return normPath[len(prefix) :]
     return path
 
 
@@ -157,16 +176,165 @@ def sortTests(tests: t.Iterable[str], testDir: str | None = None) -> t.Iterable[
     return sorted(tests, key=lambda x: (0 if testNameForPath(x, testDir).startswith("manual") else 1, x))
 
 
+def _iterUnitTests(suite: unittest.TestSuite | unittest.TestCase) -> t.Iterator[unittest.TestCase]:
+    if isinstance(suite, unittest.TestSuite):
+        for item in suite:
+            yield from _iterUnitTests(item)
+    else:
+        yield suite
+
+
+class TimingTestResult(unittest.TextTestResult):
+    def __init__(
+        self,
+        stream: t.Any,
+        descriptions: bool,
+        verbosity: int,
+        *,
+        onStart: t.Callable[[unittest.TestCase], None] | None = None,
+        onStop: t.Callable[[unittest.TestCase], None] | None = None,
+    ) -> None:
+        super().__init__(stream, descriptions, verbosity)
+        self.times: list[tuple[float, str]] = []
+        self._startTimes: dict[str, float] = {}
+        self._onStart = onStart
+        self._onStop = onStop
+
+    def startTest(self, test: unittest.TestCase) -> None:
+        super().startTest(test)
+        self._startTimes[test.id()] = time.perf_counter()
+        if self._onStart is not None:
+            self._onStart(test)
+
+    def stopTest(self, test: unittest.TestCase) -> None:
+        start = self._startTimes.pop(test.id(), None)
+        if start is not None:
+            self.times.append((time.perf_counter() - start, test.id()))
+        if self._onStop is not None:
+            self._onStop(test)
+        super().stopTest(test)
+
+
+class ProgressTestRunner(unittest.TextTestRunner):
+    def __init__(
+        self,
+        *,
+        stream: t.Any,
+        verbosity: int = 1,
+        onStart: t.Callable[[unittest.TestCase], None] | None = None,
+        onStop: t.Callable[[unittest.TestCase], None] | None = None,
+    ) -> None:
+        super().__init__(stream=stream, verbosity=verbosity)
+        self._onStart = onStart
+        self._onStop = onStop
+
+    def _makeResult(self) -> TimingTestResult:
+        return TimingTestResult(
+            self.stream,
+            self.descriptions,
+            self.verbosity,
+            onStart=self._onStart,
+            onStop=self._onStop,
+        )
+
+
+def _unitTestSearchTarget(testCase: unittest.TestCase) -> str:
+    testId = testCase.id()
+    moduleName = testId.partition(".")[0]
+    return f"unit/{moduleName}.py:{testId}"
+
+
+def discoverUnitTests(filters: TestFilter) -> list[unittest.TestCase] | None:
+    unitDir = os.path.join(filters.resolvedTestDir, "unit")
+    if not os.path.isdir(unitDir):
+        return None
+    loader = unittest.TestLoader()
+    discovered = loader.discover(start_dir=unitDir, top_level_dir=unitDir)
+    tests = list(_iterUnitTests(discovered))
+    if filters.patterns:
+        tests = [test for test in tests if filters.matches(_unitTestSearchTarget(test))]
+    return tests
+
+
+def runUnitTests(filters: TestFilter, profile: bool = False) -> tuple[bool, int]:
+    unitOnly = filters.groups == TestGroup.UNIT
+    tests = discoverUnitTests(filters)
+    if tests is None:
+        if unitOnly:
+            unitDir = os.path.join(filters.resolvedTestDir, "unit")
+            m.p(m.printColor(f"No unit tests directory found at '{unitDir}'.", color="red"))
+            return False, 0
+        return True, 0
+
+    if not tests:
+        if unitOnly:
+            m.p("No unit tests were found.")
+        return True, 0
+
+    suite = unittest.TestSuite(tests)
+    buf = io.StringIO()
+    start = time.perf_counter()
+    with alive_bar(len(tests), dual_line=True, length=20) as progress:
+
+        def onStart(test: unittest.TestCase) -> None:
+            with contextlib.suppress(UnicodeEncodeError):
+                progress.text(test.id())
+
+        def onStop(_test: unittest.TestCase) -> None:
+            with contextlib.suppress(UnicodeEncodeError):
+                progress()  # pylint: disable=not-callable
+
+        runner = ProgressTestRunner(stream=buf, verbosity=1, onStart=onStart, onStop=onStop)
+        with m.newMessageState(
+            fh=io.StringIO(),
+            printMode="plain",
+            dieOn="nothing",
+            silent=False,
+            printOn="everything",
+        ) as _:
+            result = runner.run(suite)
+    elapsed = time.perf_counter() - start
+
+    if profile and isinstance(result, TimingTestResult):
+        printProfile(result.times)
+
+    if result.wasSuccessful():
+        m.p(m.printColor(f"✔ All {result.testsRun} unit tests passed ({elapsed:.2f}s).", color="green"))
+        return True, result.testsRun
+
+    output = buf.getvalue().rstrip()
+    if output:
+        m.p(output)
+    m.p(
+        m.printColor(
+            f"✘ Unit tests failed ({len(result.failures)} failures, {len(result.errors)} errors out of {result.testsRun} tests).",
+            color="red",
+        ),
+    )
+    return False, result.testsRun
+
+
 def run(
     filters: TestFilter,
     md: t.MetadataManager | None = None,
     profile: bool = False,
 ) -> bool:
+    runUnit = TestGroup.UNIT in filters.groups
+    runSpecs = bool(filters.groups & TestGroup.SPECS)
+    unitPassed = True
+    unitRan = 0
+    if runUnit:
+        unitPassed, unitRan = runUnitTests(filters, profile=profile)
+        if not runSpecs:
+            return unitPassed
+    if not runSpecs:
+        return unitPassed
     testDir = filters.resolvedTestDir
     paths = testPaths(filters)
     if len(paths) == 0:
-        m.p("No tests were found")
-        return True
+        if unitRan == 0:
+            m.p("No tests were found.")
+        return unitPassed
     numPassed = 0
     total = 0
     fails = []
@@ -182,7 +350,8 @@ def run(
             with m.newMessageState(fh=consoleFh, printMode="plain") as _:
                 doc = processTest(path, md)
                 testConsole = consoleFh.getvalue()
-            testOutput = doc.serialize()
+            with doc:
+                testOutput = doc.serialize()
             times.append((time.perf_counter() - start, testName))
             if testOutput is None:
                 m.p(m.printColor("Serialization failed.", color="red"))
@@ -206,8 +375,11 @@ def run(
     if profile:
         printProfile(times)
     if numPassed == total:
-        m.p(m.printColor("✔ All tests passed.", color="green"))
-        return True
+        if unitPassed:
+            m.p(m.printColor("✔ All tests passed.", color="green"))
+        else:
+            m.p(m.printColor("✔ All integration tests passed, but unit tests failed (see above).", color="red"))
+        return unitPassed
     m.p(m.printColor(f"✘ {numPassed}/{total} tests passed.", color="red"))
     m.p(m.printColor("Failed Tests:", color="red"))
     for fail in fails:
@@ -234,7 +406,7 @@ def rebase(
             start = time.perf_counter()
             with m.newMessageState(fh=replaceExtension(path, ".console.txt"), printMode="plain") as _:
                 doc = processTest(path, md)
-            with m.messagesSilent() as _:
+            with doc, m.messagesSilent() as _:
                 doc.finish(newline="\n")
             times.append((time.perf_counter() - start, testName))
     except Exception as e:
@@ -263,6 +435,8 @@ def processTest(
         addTestMetadata(doc)
         doc.preprocess()
     except Exception as e:
+        if doc is not None:
+            doc.close()
         print(f"Error running test {path}:\n  {e}")  # noqa: T201
         raise e
     assert doc is not None

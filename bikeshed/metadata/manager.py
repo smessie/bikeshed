@@ -2,13 +2,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
 import re
-import subprocess
 from collections import Counter, OrderedDict, defaultdict
 from datetime import date, datetime, timedelta
-
-from isodate import Duration
 
 from .. import config, h, repository, t
 from .. import messages as m
@@ -635,26 +631,7 @@ def getSpecRepository(doc: t.SpecT) -> repository.Repository | None:
     Returns a "shortname" of the repo, and the full url.
     """
     if doc and doc.inputSource and doc.inputSource.hasDirectory():
-        source_dir = doc.inputSource.directory()
-        try:
-            with open(os.devnull, "wb") as fnull:
-                remotes = str(
-                    subprocess.check_output(["git", "remote", "-v"], stderr=fnull, cwd=source_dir),
-                    encoding="utf-8",
-                )
-            searches = [
-                r"origin\tgit@github\.([\w.-]+):([\w-]+)/([\w-]+)(?:\.git)? \(\w+\)",
-                r"origin\thttps://github\.([\w.-]+)/([\w-]+)/([\w-]+)(?:\.git)? \(\w+\)",
-                r"origin\thttps://github\.([\w.-]+)/([\w-]+)/([\w-]+)/? \(\w+\)",
-            ]
-            for search_re in searches:
-                search = re.search(search_re, remotes)
-                if search:
-                    return repository.GithubRepository(*search.groups())
-            return None
-        except subprocess.CalledProcessError:
-            # check_output will throw CalledProcessError when not in a git repo
-            return None
+        return repository.getGithubRepositoryFromGitDir(doc.inputSource.directory())
     return None
 
 
@@ -663,12 +640,14 @@ def canonicalizeExpiryDate(base: date, expires: timedelta | datetime | date | No
         return None
     if isinstance(expires, timedelta):
         return base + expires
-    if isinstance(expires, Duration):
-        return t.cast(date, base + expires)
     if isinstance(expires, datetime):
         return expires.date()
     if isinstance(expires, date):
         return expires
+    from isodate import Duration
+
+    if isinstance(expires, Duration):
+        return t.cast(date, base + expires)
     m.die(f"Unexpected expiry type: canonicalizeExpiryDate({base}, {expires})")
     return None
 
@@ -676,23 +655,23 @@ def canonicalizeExpiryDate(base: date, expires: timedelta | datetime | date | No
 def parseDoc(doc: t.SpecT) -> None:
     # Look through the doc for any additional metadata information that might be needed.
 
-    for el in h.findAll(".replace-with-note-class", doc):
-        h.removeClass(el, "replace-with-note-class")
-        h.addClass(doc, el, doc.md.noteClass)
-    for el in h.findAll(".replace-with-issue-class", doc):
-        h.removeClass(el, "replace-with-issue-class")
-        h.addClass(doc, el, doc.md.issueClass)
-    for el in h.findAll(".replace-with-assertion-class", doc):
-        h.removeClass(el, "replace-with-assertion-class")
-        h.addClass(doc, el, doc.md.assertionClass)
-    for el in h.findAll(".replace-with-advisement-class", doc):
-        h.removeClass(el, "replace-with-advisement-class")
-        h.addClass(doc, el, doc.md.advisementClass)
+    for el in h.findByClass(doc, "replace-with-note-class"):
+        el.removeClass("replace-with-note-class")
+        el.addClass(doc.md.noteClass)
+    for el in h.findByClass(doc, "replace-with-issue-class"):
+        el.removeClass("replace-with-issue-class")
+        el.addClass(doc.md.issueClass)
+    for el in h.findByClass(doc, "replace-with-assertion-class"):
+        el.removeClass("replace-with-assertion-class")
+        el.addClass(doc.md.assertionClass)
+    for el in h.findByClass(doc, "replace-with-advisement-class"):
+        el.removeClass("replace-with-advisement-class")
+        el.addClass(doc.md.advisementClass)
 
     if (
         "feedback-header" in doc.md.boilerplate
         and "issues-index" in doc.md.boilerplate
-        and h.find("." + doc.md.issueClass, doc) is not None
+        and h.hasByClass(doc, doc.md.issueClass)
     ):
         # There's at least one inline issue.
         doc.md.issues.append(("Inline In Spec", "#issues-index"))

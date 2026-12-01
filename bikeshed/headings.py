@@ -7,33 +7,31 @@ from . import messages as m
 def processHeadings(doc: t.SpecT, scope: str = "doc") -> None:
     # scope arg can be "doc" or "all"
     # "doc" ignores things that are part of boilerplate
-    allHeadings = h.findAll("h2, h3, h4, h5, h6", doc)
+    allHeadings = h.findHeadings(doc)
     for el in allHeadings:
-        h.addClass(doc, el, "heading")
+        el.addClass("heading")
     headings = []
     for el in allHeadings:
-        if h.hasClass(doc, el, "settled"):
+        if el.hasClass("settled"):
             continue
-        if scope == "doc" and h.treeAttr(el, "bs-boilerplate"):
+        if scope == "doc" and el.treeAttr("bs-boilerplate"):
             continue
         headings.append(el)
     resetHeadings(headings)
-    determineHeadingLevels(doc, headings)
+    determineHeadingLevels(headings)
     addHeadingIds(doc, headings)
     addHeadingAlgorithms(headings)
     h.fixupIDs(doc, headings)
     addHeadingBonuses(headings)
     for el in headings:
-        h.addClass(doc, el, "settled")
+        el.addClass("settled")
     if scope == "all" and doc.doctype.group.privSec:
-        checkPrivacySecurityHeadings(doc, h.findAll(".heading", doc))
+        checkPrivacySecurityHeadings(doc, h.findByClass(doc, "heading"))
 
 
 def resetHeadings(headings: list[t.ElementT]) -> None:
     for header in headings:
-        content = h.E.span({"class": "content"})
-        h.moveContents(content, header)
-        h.appendChild(header, content)
+        header.wrapContents(h.E.span({"class": "content"}))
 
 
 def addHeadingIds(doc: t.SpecT, headings: list[t.ElementT]) -> None:
@@ -43,19 +41,19 @@ def addHeadingIds(doc: t.SpecT, headings: list[t.ElementT]) -> None:
             if header.get("data-dfn-type") is None:
                 # dfn headings will get their IDs assigned by the dfn code
                 neededIds.add(header)
-                contentEl = t.cast("t.ElementT", h.find(".content", header))
-                id = config.simplifyText(h.textContent(contentEl))
+                contentEl = t.cast("t.ElementT", h.findFirstByClass(header, "content"))
+                id = config.simplifyText(contentEl.textContent())
                 header.set("id", h.safeID(doc, id))
     h.addOldIDs(headings)
     if len(neededIds) == 0:
         pass
     elif 1 <= len(neededIds) <= 5:
         for el in h.sortElements(neededIds):
-            m.warn(f"The heading '{h.textContent(el)}' needs a manually-specified ID.", el=el)
+            m.warn(f"The heading '{el.textContent()}' needs a manually-specified ID.", el=el)
     else:
         m.warn(
             "You should manually provide IDs for your headings:\n"
-            + "\n".join("  " + h.textContent(el) for el in h.sortElements(neededIds)),
+            + "\n".join("  " + el.textContent() for el in h.sortElements(neededIds)),
         )
 
 
@@ -63,8 +61,8 @@ def checkPrivacySecurityHeadings(doc: t.SpecT, headings: list[t.ElementT]) -> No
     security = False
     privacy = False
     for header in headings:
-        contentEl = t.cast("t.ElementT", h.find(".content", header))
-        text = h.textContent(contentEl).lower()
+        contentEl = t.cast("t.ElementT", h.findFirstByClass(header, "content"))
+        text = contentEl.textContent().lower()
         if "security" in text and "considerations" in text:
             security = True
         if "privacy" in text and "considerations" in text:
@@ -93,10 +91,10 @@ def checkPrivacySecurityHeadings(doc: t.SpecT, headings: list[t.ElementT]) -> No
 def addHeadingAlgorithms(headings: list[t.ElementT]) -> None:
     for header in headings:
         if header.get("data-algorithm") == "":
-            header.set("data-algorithm", h.textContent(header).strip())
+            header.set("data-algorithm", header.textContent().strip())
 
 
-def determineHeadingLevels(doc: t.SpecT, headings: list[t.ElementT]) -> None:
+def determineHeadingLevels(headings: list[t.ElementT]) -> None:
     headerLevel = [0, 0, 0, 0, 0]
 
     def incrementLevel(level: int) -> None:
@@ -117,10 +115,10 @@ def determineHeadingLevels(doc: t.SpecT, headings: list[t.ElementT]) -> None:
 
         # Reset, if this is a re-run.
         if header.get("data-level"):
-            del header.attrib["data-level"]
+            header.removeAttr("data-level")
 
         # If we encounter a no-num or an appendix, don't number it or any in the same section.
-        if h.hasClass(doc, header, "no-num") or h.textContent(header).lstrip()[0:9].lower() == "appendix ":
+        if header.hasClass("no-num") or header.textContent().lstrip()[0:9].lower() == "appendix ":
             skipLevel = min(level, skipLevel)
             continue
         if skipLevel < level:
@@ -137,4 +135,4 @@ def addHeadingBonuses(headings: list[t.ElementT]) -> None:
         level = header.get("data-level")
         if level is not None:
             secno = h.E.span({"class": "secno"}, level + ". ")
-            header.insert(0, secno)
+            header.prependChild(secno)

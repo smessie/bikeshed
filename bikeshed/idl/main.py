@@ -1,77 +1,101 @@
 from __future__ import annotations
 
-import re
-
-import widlparser
-
 from .. import config, dfns, h, t
 from .. import messages as m
-from .markers import IDLUI, DebugIDLBuilder, IDLBuilder, IDLSilent, IDLTreeBuilder
-from .merge import mergeMarkup
+from . import ast
+from .markers import (
+    IDLUI,
+    DebugIDLBuilder,
+    IDLBuilder,
+    IDLSilent,
+    IDLTreeBuilder,
+    findLocalManualDfn,
+    mergeManualDfnLinkingTexts,
+    normalizeIdlWhitespace,
+    validateIDLConstructs,
+)
+from .parser import IDLParser
 
-
-class IDLParser(widlparser.parser.Parser):
-    """`widlparser.Parser` subclass that can defer symbol lookups during single-pass parsing."""
-
-    deferSymbolLookup: bool = False
-
-    def get_type(self, name: str) -> widlparser.Construct | None:
-        if self.deferSymbolLookup:
-            return None
-        return super().get_type(name)
+if t.TYPE_CHECKING:
+    from ..refs.ref import Ref
+    from .markers import NewIdlDfnT
 
 
 def markupIDL(doc: t.SpecT) -> None:
-    idlEls = h.findAll("pre.idl:not([bs-no-idl]), xmp.idl:not([bs-no-idl])", doc)
-    for el in h.findAll("script[type=idl]", doc):
-        # To help with syntax-highlighting, <script type=idl> is also allowed here.
-        idlEls.append(el)
-        el.tag = "pre"
-        h.removeAttr(el, "type")
-        h.addClass(doc, el, "idl")
+    doc.pendingIdlBlocks.clear()
+    doc.pendingParsedIdlBlocks.clear()
+    doc.normativeIdlBlocks.clear()
+    doc.preResolvedRefs.clear()
+    idlEls: list[t.ElementT] = []
+    for el in h.findByTag(doc, "pre", "xmp", "script"):
+        if el.tag == "script":
+            if el.get("type") == "idl":
+                # To help with syntax-highlighting, <script type=idl> is also allowed here.
+                idlEls.append(el)
+                el.tag = "pre"
+                el.removeAttr("type")
+                el.addClass("idl")
+        elif el.get("bs-no-idl") is None and el.hasClass("idl"):
+            idlEls.append(el)
     if not idlEls:
         return
 
     assert isinstance(doc.widl, IDLParser)
-    # Single parse pass into doc.widl, deferring symbol lookups (which widlparser
-    # only uses during parsing to validate required dictionary arguments) until
-    # every block's symbols are registered.
-    doc.widl.deferSymbolLookup = True
-    parsedBlocks: list[tuple[t.ElementT, IDLUI, t.ElementT | None, list[widlparser.Construct]]] = []
+    # Single parse pass into doc.widl; semantic validation runs after every block's symbols
+    # are registered in doc.widl.symbolTable.
+    parsedBlocks: list[tuple[t.ElementT, IDLUI, t.ElementT | None, list[ast.Construct]]] = []
     for el in idlEls:
         if h.isNormative(doc, el):
+            doc.normativeIdlBlocks.append(el)
             extraneousXmp = checkForExtraneousXmp(el)
-            text = h.textContent(el)
+            text = el.textContent()
             ui = IDLUI.fromEl(el, buffered=True)
-            doc.widl.ui = ui
-            startIdx = len(doc.widl.constructs)
-            doc.widl.parse(text)
-            parsedBlocks.append((el, ui, extraneousXmp, doc.widl.constructs[startIdx:]))
-        h.addClass(doc, el, "highlight")
-    doc.widl.ui = IDLSilent()
-    doc.widl.deferSymbolLookup = False
+            blockConstructs = doc.widl.parse(text, ui=ui)
+            parsedBlocks.append((el, ui, extraneousXmp, blockConstructs))
+        el.addClass("highlight")
     doc.extraJC.addIDLHighlighting()
 
-    # Build lxml markup directly from the already-parsed constructs and run the
-    # deferred required-dictionary-argument check against the full symbol table.
-    symbolTable = doc.widl.symbol_table
+    symbolTable = doc.widl.symbolTable
     for el, ui, extraneousXmp, blockConstructs in parsedBlocks:
         if extraneousXmp is not None:
             m.warn("Instead of nesting an <xmp> inside of <pre>, just use an <xmp> directly.", el=extraneousXmp)
         ui.flush()
-        builder: IDLTreeBuilder = DebugIDLBuilder() if doc.debug else IDLBuilder()
-        if len(el) == 0:
-            builder.buildIntoConstructs(el, blockConstructs, symbolTable=symbolTable, ui=ui)
-            if isinstance(builder, IDLBuilder) and builder.errors:
-                for error in builder.errors:
-                    m.die(error, el=el)
+        if doc.debug:
+            builder: IDLTreeBuilder = DebugIDLBuilder()
+            if not el.hasChildElements():
+                builder.buildIntoConstructs(el, blockConstructs, symbolTable=symbolTable, ui=ui)
+            else:
+                from .merge import mergeMarkup  # noqa: PLC0415
+
+                parsed = builder.buildNodesFromConstructs(blockConstructs, symbolTable=symbolTable, ui=ui)
+                merged = mergeMarkup(el, parsed)
+                el.replaceContents(merged)
+            continue
+
+        if not el.hasChildElements():
+            # Plain-text block (the 99% case): validate semantics now (in document order before
+            # processDfns), and defer DOM emission to processIDL so final <dfn>/<a> nodes can be
+            # emitted directly without <idl> placeholders or DocumentIndex tag/attr churn.
+            validateIDLConstructs(blockConstructs, symbolTable=symbolTable, ui=ui)
+            doc.pendingParsedIdlBlocks.append((el, ui, blockConstructs))
         else:
-            parsed = builder.buildNodesFromConstructs(blockConstructs, symbolTable=symbolTable, ui=ui)
-            if isinstance(builder, IDLBuilder) and builder.errors:
-                for error in builder.errors:
-                    m.die(error, el=el)
+            # Block with manual author markup inside <pre class=idl>: merge eagerly before
+            # processDfns so manual <dfn>s inherit bs-idl-type / bs-idl-for.
+            from .merge import mergeMarkup  # noqa: PLC0415
+
+            idlBuilder = IDLBuilder()
+            parsed = idlBuilder.buildNodesFromConstructs(blockConstructs, symbolTable=symbolTable, ui=ui)
+            if idlBuilder.errors:
+                for errorMsg, lineNum in idlBuilder.errors:
+                    if lineNum is not None:
+                        m.die(errorMsg, lineNum=lineNum)
+                    else:
+                        m.die(errorMsg, el=el)
             merged = mergeMarkup(el, parsed)
-            h.replaceContents(el, merged)
+            el.replaceContents(merged)
+            idlChildren = list(el.iterElements("idl"))
+            if idlChildren:
+                doc.pendingIdlBlocks.append((el, idlChildren))
 
 
 def checkForExtraneousXmp(el: t.ElementT) -> t.ElementT | None:
@@ -79,25 +103,38 @@ def checkForExtraneousXmp(el: t.ElementT) -> t.ElementT | None:
     # which makes the markup-merger complain.
     # Strip the xmp out; it performed its duties of safely parsing.
     # Return the stripped element so the caller can warn in document order.
-    onlyChild = h.hasOnlyChild(el)
+    onlyChild = el.hasOnlyChild()
     if onlyChild is None:
         return None
-    if h.hasAttr(onlyChild, "bs-was-xmp"):
-        h.transferAttributes(onlyChild, el, mergeClass=True)
-        h.replaceWithContents(onlyChild)
+    if onlyChild.hasAttr("bs-was-xmp"):
+        onlyChild.transferAttributes(el, mergeClass=True)
+        onlyChild.replaceWithContents()
         return onlyChild
     return None
 
 
-def markupIDLBlock(pre: t.ElementT, doc: t.SpecT) -> set[t.ElementT]:
-    localDfns = set()
-    forcedInterfaces = []
-    for x in (h.treeAttr(pre, "bs-dfn-force") or "").split():
+def markupIDLBlock(
+    pre: t.ElementT,
+    doc: t.SpecT,
+    idlEls: t.Iterable[t.ElementT] | None = None,
+    updatedLocalDfns: dict[t.ElementT, list[str]] | None = None,
+) -> tuple[list[t.ElementT], set[t.ElementT]]:
+    newDfns: list[t.ElementT] = []
+    localDfns: set[t.ElementT] = set()
+    forcedInterfaces: set[str] = set()
+    for x in (pre.treeAttr("bs-dfn-force") or "").split():
         x = x.strip()
         if x.endswith("<interface>"):
             x = x[:-11]
-        forcedInterfaces.append(x)
-    for el in h.findAll("idl", pre):
+        forcedInterfaces.add(x)
+    canPreResolve = not (
+        pre.treeAttr("bs-link-spec")
+        or pre.treeAttr("bs-link-status")
+        or pre.treeAttr("bs-link-for")
+        or pre.treeAttr("bs-link-for-hint")
+    )
+    elements = idlEls if idlEls is not None else pre.iterElements("idl")
+    for el in elements:
         idlType = el.get("bs-idl-type")
         if idlType is None:
             m.die(
@@ -105,41 +142,35 @@ def markupIDLBlock(pre: t.ElementT, doc: t.SpecT) -> set[t.ElementT]:
                 el=el,
             )
             continue
-        forceDfn = False
-        ref = None
-        idlText: str
-        for idlText in (el.get("bs-lt") or "").split("|"):
-            if idlType == "interface" and idlText in forcedInterfaces:
-                forceDfn = True
-            linkFors = t.cast("list[str|None]", config.splitForValues(el.get("bs-idl-for", ""))) or [None]
-            for linkFor in linkFors:
-                ref = doc.refs.getRef(
-                    text=idlText,
-                    linkType=idlType,
-                    linkFor=linkFor,
-                    status="local",
-                    el=el,
-                    error=False,
-                )
-                if ref:
-                    break
-            if ref:
-                break
+        rawLt = el.get("bs-lt") or ""
+        linkingTexts = rawLt.split("|")
+        forceDfn = bool(
+            forcedInterfaces and idlType == "interface" and any(lt in forcedInterfaces for lt in linkingTexts),
+        )
+        rawFor = el.get("bs-idl-for")
+        linkFors: list[str] = config.splitForValues(rawFor) if rawFor else []
+        ref: Ref | str | None = None
+        idlText = ""
+        if not forceDfn:
+            ref, idlText = findLocalManualDfn(doc, idlType, linkingTexts, linkFors, el=el)
         if ref is None or isinstance(ref, str) or forceDfn:
             el.tag = "dfn"
             el.set("data-dfn-type", idlType)
             if (idlLt := el.get("bs-lt")) is not None:
                 el.set("data-lt", idlLt)
-                h.removeAttr(el, "bs-lt")
+                el.removeAttr("bs-lt")
             if idlFor := el.get("bs-idl-for"):
                 el.set("data-dfn-for", idlFor)
+            newDfns.append(el)
         else:
             # Copy over the auto-generated linking text to the manual dfn.
             dfn = ref.el
-            # How in the hell does this work, the url is not a selector???
             assert dfn is not None
-            lts = combineIdlLinkingTexts(el.get("bs-lt"), dfn.get("data-lt"))
-            dfn.set("data-lt", lts)
+            if updatedLocalDfns is not None:
+                mergeManualDfnLinkingTexts(dfn, linkingTexts, updatedLocalDfns)
+            else:
+                lts = combineIdlLinkingTexts(el.get("bs-lt"), dfn.get("data-lt"))
+                dfn.set("data-lt", lts)
             localDfns.add(dfn)
 
             # Reset the <idl> element to be a link to the manual dfn.
@@ -150,8 +181,10 @@ def markupIDLBlock(pre: t.ElementT, doc: t.SpecT) -> set[t.ElementT]:
                 el.set("bs-link-for", idlFor)
             if el.get("id"):
                 # ID was defensively added by the Marker.
-                del el.attrib["id"]
-    return localDfns
+                el.removeAttr("id")
+            if canPreResolve and ref.text == idlText:
+                doc.preResolvedRefs[el] = ref
+    return newDfns, localDfns
 
 
 def combineIdlLinkingTexts(t1: str | None, t2: str | None) -> str:
@@ -163,29 +196,51 @@ def combineIdlLinkingTexts(t1: str | None, t2: str | None) -> str:
     return "|".join(t1s)
 
 
-def normalizeIdlWhitespace(text: str) -> str:
-    # Remove all whitespace...
-    text = re.sub(r"\s+", "", text)
-    # Then add whitespace after commas
-    text = re.sub(r",", ", ", text)
-    return text
-
-
 def getParser() -> IDLParser:
     return IDLParser(ui=IDLSilent())
 
 
 def processIDL(doc: t.SpecT) -> None:
-    localDfns = set()
-    for pre in h.findAll("pre.idl, xmp.idl", doc):
-        if pre.get("bs-no-idl") is not None:
-            continue
-        if not h.isNormative(doc, pre):
-            continue
-        localDfns.update(markupIDLBlock(pre, doc))
+    if not doc.pendingIdlBlocks and not doc.pendingParsedIdlBlocks:
+        return
 
-    idlDfns = h.findAll("pre.idl:not([bs-no-idl]) dfn, xmp.idl:not([bs-no-idl]) dfn", doc) + list(localDfns)
-    idlDfns = sorted(idlDfns, key=lambda x: (x.get("bs-line-number") or "", h.textContent(x)))
-    dfns.classifyDfns(doc, idlDfns)
-    h.fixupIDs(doc, idlDfns)
-    doc.refs.addLocalDfns(doc, (dfn for dfn in idlDfns if dfn.get("id") is not None))
+    newIdlDfns: list[NewIdlDfnT] = []
+    updatedLocalDfns: dict[t.ElementT, list[str]] = {}
+    builtinCache: dict[tuple[str, str], Ref | None] = {}
+
+    if doc.pendingParsedIdlBlocks:
+        builder = IDLBuilder()
+        for pre, ui, blockConstructs in doc.pendingParsedIdlBlocks:
+            builder.buildDirectInto(
+                pre,
+                blockConstructs,
+                doc=doc,
+                ui=ui,
+                newIdlDfns=newIdlDfns,
+                updatedLocalDfns=updatedLocalDfns,
+                builtinCache=builtinCache,
+            )
+        doc.pendingParsedIdlBlocks.clear()
+
+    mergedNewDfns: list[t.ElementT] = []
+    if doc.pendingIdlBlocks:
+        for pre, idlEls in doc.pendingIdlBlocks:
+            blockNewDfns, _ = markupIDLBlock(pre, doc, idlEls, updatedLocalDfns=updatedLocalDfns)
+            mergedNewDfns.extend(blockNewDfns)
+        doc.pendingIdlBlocks.clear()
+
+    if mergedNewDfns:
+        mergedNewDfns = sorted(mergedNewDfns, key=lambda x: (x.get("bs-line-number") or "", x.textContent()))
+        dfns.classifyDfns(doc, mergedNewDfns)
+        h.addOldIDs(mergedNewDfns)
+
+    if newIdlDfns or mergedNewDfns:
+        h.dedupIDs(doc)
+
+    if newIdlDfns:
+        doc.refs.addIdlLocalDfns(newIdlDfns)
+    if mergedNewDfns:
+        doc.refs.addLocalDfns(dfn for dfn in mergedNewDfns if dfn.get("id") is not None)
+    if updatedLocalDfns:
+        for dfn, extraLts in updatedLocalDfns.items():
+            doc.refs.addLocalDfnTexts(dfn, extraLts)

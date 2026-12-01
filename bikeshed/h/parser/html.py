@@ -8,6 +8,7 @@ from enum import Enum
 from ... import config, t
 from ... import messages as m
 from .. import elements
+from ..tree import Element
 from . import macros, preds
 from .indents import findLineEnd, nextLinePos, skipHws
 from .nodes import (
@@ -19,8 +20,7 @@ from .nodes import (
     SafeText,
     SelfClosedTag,
     StartTag,
-    escapeAttr,
-    minimalEscapeAttr,
+    buildElementFromRawAttrs,
 )
 from .preds import charRefs
 from .result import Err, Ok
@@ -114,6 +114,7 @@ ATTR_SHORTCUTS = {
 _ASCII_TAGNAME_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9._-]*")
 _HTML_TAG_PEEK_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9._-]*)")
 _ASCII_ATTRNAME_RE = re.compile(r"[a-zA-Z0-9._:-]+")
+_ASCII_ATTRNAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
 _WHITESPACE_RE = re.compile(r"[\t\n\x0c ]+")
 _UNQUOTED_ATTR_STOP_RE = re.compile(r"[\t\n\x0c >\"'<`&]")
 _SVG_DOCTYPE_RE = re.compile(r"\s+svg(?![\w-])", re.I)
@@ -131,8 +132,10 @@ metadataXmpEndRe = re.compile(r"</xmp>(.*)")
 
 def isDatablock(tag: StartTag, loc: str) -> str | None:
     """Return the single Bikeshed datablock class on `tag`, or `None` (logging an error if multiple match)."""
-    tag.finalize()
-    types = [x for x in tag.classes if isDatablockClass(x)]
+    classes = tag.getClasses()
+    if not classes:
+        return None
+    types = [x for x in classes if isDatablockClass(x)]
     if len(types) == 0:
         return None
     elif len(types) == 1:
@@ -159,21 +162,34 @@ def parseStartTag(
     parseRepoLink: t.Callable[[Stream, int, str, int], ResultT[list[ParserNode]]] | None = None,
 ) -> ResultT[StartTag | SelfClosedTag | list[ParserNode]]:
     """Parse an HTML start tag (or void/self-closed tag, or `<org/repo#123>` repository link) at `start`."""
-    if s[start] != "<":
+    chars = s.chars
+    length = s.length
+    if start >= length or chars[start] != "<":
         return Err(start)
-    else:
-        i = start + 1
+    nameStart = start + 1
+    match = _ASCII_TAGNAME_RE.match(chars, nameStart)
+    if match is None:
+        return Err(start)
+    i = match.end()
+    if i < length and chars[i] >= "\xb7":
+        while i < length and preds.isTagnameChar(chars[i]):
+            i += 1
+    tagname = chars[nameStart:i].lower()
 
-    tagname, i, _ = parseTagName(s, i)
-    if tagname is None:
-        return Err(start)
+    # Fast path for attribute-less start tags (e.g. `<p>`, `<li>`, `<code>`, `<var>`).
+    if i < length and chars[i] == ">":
+        endPos = i + 1
+        el = Element.newEmpty(tagname)
+        if tagname in elements.VOID_ELEMENTS:
+            return Ok(SelfClosedTag.fromElement(el, s, start, endPos), endPos)
+        return Ok(StartTag.fromElement(el, s, start, endPos), endPos)
 
     # At this point it might be an <org/repo#123> repo link,
     # so guard against that before going further.
-    if s[i] == "/" and s.config.repositoryLinks and parseRepoLink is not None:
-        repoLink, i, _ = parseRepoLink(s, i + 1, tagname, start)
+    if i < length and chars[i] == "/" and s.config.repositoryLinks and parseRepoLink is not None:
+        repoLink, repoEnd, _ = parseRepoLink(s, i + 1, tagname, start)
         if repoLink:
-            return Ok(repoLink, i)
+            return Ok(repoLink, repoEnd)
         # If that failed, this'll just hit the "bad self-closing syntax" error path,
         # which is fine, so let it just run its course.
 
@@ -184,19 +200,24 @@ def parseStartTag(
     if attrs is None:
         return Err(start)
 
-    safeAttrs: t.SafeAttrDict = {k: minimalEscapeAttr(v) for k, v in attrs.items()}
+    wsChars = preds.WHITESPACE_CHARS
+    while i < length and chars[i] in wsChars:
+        i += 1
 
-    _, i, _ = parseWhitespace(s, i)
-
-    el: SelfClosedTag | StartTag
-    if s[i] == "/":
-        if s[i + 1] == ">" and (
-            tagname in ("br", "link", "meta")
-            or preds.isXMLishTagname(tagname)
-            or (s.config.rawHtml and tagname in elements.VOID_ELEMENTS)
+    if i < length and chars[i] == "/":
+        if (
+            i + 1 < length
+            and chars[i + 1] == ">"
+            and (
+                tagname in ("br", "link", "meta")
+                or preds.isXMLishTagname(tagname)
+                or (s.config.rawHtml and tagname in elements.VOID_ELEMENTS)
+            )
         ):
-            el = SelfClosedTag.fromStream(s, start, i + 2, tagname, safeAttrs)
-            return Ok(el if s.config.rawHtml else canonicalizeShortcuts(el), i + 2)
+            if attrs and not s.config.rawHtml:
+                canonicalizeShortcuts(tagname, attrs, s, start)
+            domEl = buildElementFromRawAttrs(tagname, attrs) if attrs else Element.newEmpty(tagname)
+            return Ok(SelfClosedTag.fromElement(domEl, s, start, i + 2), i + 2)
         elif tagname in elements.VOID_ELEMENTS:
             m.die(f"Void element (<{tagname}>) with a spurious trailing /.", lineNum=s.loc(start))
             i += 1
@@ -209,20 +230,21 @@ def parseStartTag(
             i += 1
             # Again, just skip it and keep going.
 
-    if s[i] == ">":
+    if i < length and chars[i] == ">":
+        if attrs and not s.config.rawHtml:
+            canonicalizeShortcuts(tagname, attrs, s, start)
+        domEl = buildElementFromRawAttrs(tagname, attrs) if attrs else Element.newEmpty(tagname)
         if tagname in elements.VOID_ELEMENTS:
-            el = SelfClosedTag.fromStream(s, start, i + 1, tagname, safeAttrs)
-        else:
-            el = StartTag.fromStream(s, start, i + 1, tagname, safeAttrs)
-        return Ok(el if s.config.rawHtml else canonicalizeShortcuts(el), i + 1)
+            return Ok(SelfClosedTag.fromElement(domEl, s, start, i + 1), i + 1)
+        return Ok(StartTag.fromElement(domEl, s, start, i + 1), i + 1)
 
-    if s.eof(i):
+    if i >= length:
         m.die(f"Tag <{tagname}> wasn't closed at end of file.", lineNum=s.loc(start))
         return Err(start)
 
     # If I can, guess at what the 'garbage' is so I can display it.
     # Only look at next 20 chars, tho, so I don't spam the console.
-    next20 = s.slice(i, i + 20)
+    next20 = chars[i : i + 20]
     if ">" in next20 or " " in next20:
         garbageEnd = min(config.safeIndex(next20, ">", 20), config.safeIndex(next20, " ", 20))
         m.die(
@@ -234,29 +256,56 @@ def parseStartTag(
     return Err(start)
 
 
-def canonicalizeShortcuts(el: StartTag | SelfClosedTag) -> StartTag | SelfClosedTag:
-    """Rewrite Bikeshed shorthand attributes (like `export`, `for`, `lt`, and boolean dfn/link types) to canonical `bs-*`/`data-*` names."""
-    attrs = el.attrs
+_NON_SHORTCUT_ATTRS = frozenset(
+    (
+        "class",
+        "id",
+        "href",
+        "src",
+        "style",
+        "rel",
+        "alt",
+        "colspan",
+        "rowspan",
+        "role",
+        "aria-label",
+        "lang",
+        "dir",
+        "tabindex",
+    ),
+)
+
+
+def canonicalizeShortcuts(tag: str, attrs: dict[str, str], s: Stream, start: int) -> None:
+    """Rewrite Bikeshed shorthand attributes (like `export`, `for`, `lt`, and boolean dfn/link types) to canonical `bs-*`/`data-*` names in place."""
     if not attrs:
-        return el
-    for oldAttr in tuple(attrs):
-        if newAttr := ATTR_SHORTCUTS.get(oldAttr):
+        return
+    if len(attrs) == 1 and next(iter(attrs)) in _NON_SHORTCUT_ATTRS:
+        return
+    toRename: list[tuple[str, str]] | None = None
+    for oldAttr in attrs:
+        if (newAttr := ATTR_SHORTCUTS.get(oldAttr)) is not None:
+            if toRename is None:
+                toRename = [(oldAttr, newAttr)]
+            else:
+                toRename.append((oldAttr, newAttr))
+    if toRename is not None:
+        for oldAttr, newAttr in toRename:
             attrs[newAttr] = attrs.pop(oldAttr)
 
     # Some of these attrs conflict with existing real attributes on some elements.
     # Instead, limit the search/transforms to the relevant elements.
-    tag = el.tag
     if tag in ("dfn", "h2", "h3", "h4", "h5", "h6"):
         for dfnType, val in attrs.items():
             if dfnType in config.dfnTypes:
                 if val == "":
                     del attrs[dfnType]
-                    attrs["data-dfn-type"] = escapeAttr(dfnType)
+                    attrs["data-dfn-type"] = dfnType
                     break
                 elif dfnType == "type" and val in config.dfnTypes:
                     m.die(
                         f"You used type={val}, which isn't valid. Instead use just {val} as a boolean attribute, or dfn-type={val}.",
-                        lineNum=el.loc,
+                        lineNum=s.loc(start),
                     )
                     del attrs["type"]
                     break
@@ -265,7 +314,7 @@ def canonicalizeShortcuts(el: StartTag | SelfClosedTag) -> StartTag | SelfClosed
         for linkType in attrs:
             if linkType in config.linkTypes:
                 del attrs[linkType]
-                attrs["data-link-type"] = escapeAttr(linkType)
+                attrs["data-link-type"] = linkType
                 break
 
     if tag in ("a", "l", "bs-link"):
@@ -298,35 +347,43 @@ def canonicalizeShortcuts(el: StartTag | SelfClosedTag) -> StartTag | SelfClosed
     if tag == "span" and ("bs-attribute-info" in attrs or "bs-dict-member-info" in attrs) and "for" in attrs:
         attrs["bs-for"] = attrs.pop("for")
 
-    return el
-
 
 def parseTagName(s: Stream, start: int) -> ResultT[str]:
     """Parse an HTML/XML tag name at `start` and return it lowercased."""
-    match = _ASCII_TAGNAME_RE.match(s.chars, start)
+    chars = s.chars
+    match = _ASCII_TAGNAME_RE.match(chars, start)
     if not match:
         return Err(start)
     end = match.end()
-    while preds.isTagnameChar(s[end]):
-        end += 1
-    return Ok(s.chars[start:end].lower(), end)
+    length = s.length
+    if end < length and chars[end] >= "\xb7":
+        while end < length and preds.isTagnameChar(chars[end]):
+            end += 1
+    return Ok(chars[start:end].lower(), end)
 
 
 def parseAttributeList(s: Stream, start: int) -> ResultT[dict[str, str]]:
     """Parse zero or more HTML attributes (and attribute-list macros) inside a start tag."""
-    _, i, _ = parseWhitespace(s, start)
+    chars = s.chars
+    length = s.length
+    wsChars = preds.WHITESPACE_CHARS
+    asciiAttrChars = _ASCII_ATTRNAME_CHARS
+    asciiAttrMatch = _ASCII_ATTRNAME_RE.match
+    rawHtml = s.config.rawHtml
+    i = start
+    while i < length and chars[i] in wsChars:
+        i += 1
     attrs: dict[str, str] = {}
-    while True:
-        if s.eof(i):
-            break
+    while i < length:
         startAttr = i
+        ch = chars[i]
 
         # Macros are allowed in attr list context, *if* they expand to an attribute list.
-        if not s.config.rawHtml and s[i] == "[":
+        if not rawHtml and ch == "[":
             macroAttrs, i, _ = macros.parseMacroToAttrs(s, i, parseAttributeList, parseWhitespace)
             if macroAttrs is None:
                 break
-            macroName = s.slice(startAttr, i)
+            macroName = chars[startAttr:i]
             for k, v in macroAttrs.items():
                 if k in attrs:
                     m.die(
@@ -335,20 +392,61 @@ def parseAttributeList(s: Stream, start: int) -> ResultT[dict[str, str]]:
                     )
                     continue
                 attrs[k] = v
-        elif preds.isAttrNameChar(s[i]):
-            attr, i, _ = parseAttribute(s, i)
-            if attr is None:
-                break
-            attrName, attrValue = attr
+        elif ch in asciiAttrChars or (ch >= "\xb7" and preds.isAttrNameChar(ch)):
+            if ch in asciiAttrChars:
+                match = asciiAttrMatch(chars, i)
+                assert match is not None
+                nameEnd = match.end()
+                if nameEnd < length and chars[nameEnd] >= "\xb7":
+                    attr, i, _ = parseAttribute(s, i)
+                    if attr is None:
+                        break
+                    attrName, attrValue = attr
+                else:
+                    attrName = chars[i:nameEnd]
+                    j = nameEnd
+                    while j < length and chars[j] in wsChars:
+                        j += 1
+                    if j < length and chars[j] == "=":
+                        j += 1
+                        while j < length and chars[j] in wsChars:
+                            j += 1
+                        if j < length and (chars[j] == '"' or chars[j] == "'"):
+                            qCh = chars[j]
+                            vStart = j + 1
+                            qEnd = chars.find(qCh, vStart)
+                            if qEnd != -1 and chars.find("&", vStart, qEnd) == -1:
+                                attrValue = chars[vStart:qEnd]
+                                i = qEnd + 1
+                            else:
+                                attr, i, _ = parseAttribute(s, i)
+                                if attr is None:
+                                    break
+                                attrName, attrValue = attr
+                        else:
+                            attr, i, _ = parseAttribute(s, i)
+                            if attr is None:
+                                break
+                            attrName, attrValue = attr
+                    else:
+                        attrValue = ""
+                        i = nameEnd
+            else:
+                attr, i, _ = parseAttribute(s, i)
+                if attr is None:
+                    break
+                attrName, attrValue = attr
             if attrName in attrs:
-                if s.config.rawHtml:
-                    ws, i, _ = parseWhitespace(s, i)
-                    if ws is None:
+                if rawHtml:
+                    wsStart = i
+                    while i < length and chars[i] in wsChars:
+                        i += 1
+                    if i == wsStart:
                         break
                     continue
                 m.die(f"Attribute '{attrName}' appears twice in the tag.", lineNum=s.loc(startAttr))
                 return Err(start)
-            if not s.config.rawHtml and "[" in attrValue:
+            if not rawHtml and "[" in attrValue:
                 attrValue = macros.replaceMacrosInText(
                     text=attrValue,
                     macros=s.config.macros,
@@ -360,18 +458,20 @@ def parseAttributeList(s: Stream, start: int) -> ResultT[dict[str, str]]:
         else:
             break
 
-        ws, i, _ = parseWhitespace(s, i)
-        if ws is None:
+        wsStart = i
+        while i < length and chars[i] in wsChars:
+            i += 1
+        if i == wsStart:
             # We're definitely done, just see if it should be an error or not.
-            if s.eof(i):
+            if i >= length:
                 # At the end of a macro, most likely
                 # (or the doc ended with an unclosed tag, so I'll catch that later)
                 break
-            if s[i] in ("/", ">"):
+            if chars[i] in ("/", ">"):
                 # End of a tag
                 break
             m.die(
-                f"Expected whitespace between attributes. ({s.slice(startAttr, i+5)}...)",
+                f"Expected whitespace between attributes. ({chars[startAttr : i + 5]}...)",
                 lineNum=s.loc(i),
             )
             break
@@ -380,28 +480,34 @@ def parseAttributeList(s: Stream, start: int) -> ResultT[dict[str, str]]:
 
 def parseAttribute(s: Stream, start: int) -> ResultT[tuple[str, str]]:
     """Parse a single HTML attribute (`name` or `name=value`) at `start`."""
-    match = _ASCII_ATTRNAME_RE.match(s.chars, start)
+    chars = s.chars
+    length = s.length
+    match = _ASCII_ATTRNAME_RE.match(chars, start)
     i = match.end() if match else start
-    while preds.isAttrNameChar(s[i]):
-        i += 1
+    if i < length and chars[i] >= "\xb7":
+        while i < length and preds.isAttrNameChar(chars[i]):
+            i += 1
     if i == start:
         return Err(start)
 
     # Committed to an attribute
 
-    attrName = s.slice(start, i)
+    attrName = chars[start:i]
     endOfName = i
-    _, i, _ = parseWhitespace(s, i)
-    if s[i] == "=":
+    wsChars = preds.WHITESPACE_CHARS
+    while i < length and chars[i] in wsChars:
+        i += 1
+    if i < length and chars[i] == "=":
         i += 1
     else:
         return Ok((attrName, ""), endOfName)
 
     # Now committed to a value too
 
-    _, i, _ = parseWhitespace(s, i)
+    while i < length and chars[i] in wsChars:
+        i += 1
 
-    if s[i] == '"' or s[i] == "'":
+    if i < length and (chars[i] == '"' or chars[i] == "'"):
         attrValue, i, _ = parseQuotedAttrValue(s, i)
     else:
         attrValue, i, _ = parseUnquotedAttrValue(s, i)
@@ -414,25 +520,32 @@ def parseAttribute(s: Stream, start: int) -> ResultT[tuple[str, str]]:
 
 def parseQuotedAttrValue(s: Stream, start: int) -> ResultT[str]:
     """Parse a single- or double-quoted HTML attribute value, normalizing character references."""
-    endChar = s[start]
+    chars = s.chars
+    endChar = chars[start]
     i = start + 1
-    val = ""
+    endIndex = chars.find(endChar, i)
+    if endIndex == -1:
+        m.die("Quoted attribute was never closed", lineNum=s.loc(start))
+        return Err(start)
+    ampIndex = chars.find("&", i, endIndex)
+    if ampIndex == -1:
+        return Ok(chars[i:endIndex], endIndex + 1)
+    val = chars[i:ampIndex]
     while True:
-        endIndex = s.chars.find(endChar, i)
-        if endIndex == -1:
-            m.die("Quoted attribute was never closed", lineNum=s.loc(start))
-            return Err(start)
-        ampIndex = s.chars.find("&", i, endIndex)
-        if ampIndex == -1:
-            val += s.chars[i:endIndex]
-            return Ok(val, endIndex + 1)
-        val += s.chars[i:ampIndex]
         ch, i, _ = parseCharRef(s, ampIndex, context=CharRefContext.Attr)
         if ch is None:
             val += "&"
             i = ampIndex + 1
         else:
             val += printChAsCharRef(ch)
+        endIndex = chars.find(endChar, i)
+        if endIndex == -1:
+            m.die("Quoted attribute was never closed", lineNum=s.loc(start))
+            return Err(start)
+        ampIndex = chars.find("&", i, endIndex)
+        if ampIndex == -1:
+            return Ok(val + chars[i:endIndex], endIndex + 1)
+        val += chars[i:ampIndex]
 
 
 def parseUnquotedAttrValue(s: Stream, start: int) -> ResultT[str]:
@@ -598,35 +711,48 @@ def parseWhitespace(s: Stream, start: int) -> ResultT[bool]:
 
 def parseEndTag(s: Stream, start: int) -> ResultT[EndTag]:
     """Parse an HTML closing tag (`</tag>`) at `start`."""
-    if s.slice(start, start + 2) != "</":
+    chars = s.chars
+    length = s.length
+    if start + 1 >= length or chars[start] != "<" or chars[start + 1] != "/":
         return Err(start)
     i = start + 2
 
+    # Fast path for standard ASCII closing tags (`</tag>`).
+    match = _ASCII_TAGNAME_RE.match(chars, i)
+    if match is not None:
+        end = match.end()
+        if end < length and chars[end] == ">":
+            tagname = chars[i:end].lower()
+            if tagname not in elements.VOID_ELEMENTS:
+                return Ok(EndTag.fromParts(s, start, end + 1, tagname), end + 1)
+
     # committed now
 
-    if s[i] == ">":
+    if i < length and chars[i] == ">":
         m.die("Missing end tag name. (Got </>.)", lineNum=s.loc(start))
         return Err(start)
-    if s.eof(i):
+    if i >= length:
         m.die("Hit EOF in the middle of an end tag.", lineNum=s.loc(start))
         return Err(start)
-    tagname, i, _ = parseTagName(s, i)
-    if tagname is None:
+    tagnameOpt, i, _ = parseTagName(s, i)
+    if tagnameOpt is None:
         m.die("Garbage in an end tag.", lineNum=s.loc(start))
         return Err(start)
-    if tagname in elements.VOID_ELEMENTS:
-        m.die(f"Saw an end tag </{tagname}> for a void element.", lineNum=s.loc(start))
+    if tagnameOpt in elements.VOID_ELEMENTS:
+        m.die(f"Saw an end tag </{tagnameOpt}> for a void element.", lineNum=s.loc(start))
         return Err(start)
-    if s.eof(i):
-        m.die(f"Hit EOF in the middle of an end tag </{tagname}>.", lineNum=s.loc(start))
+    if i >= length:
+        m.die(f"Hit EOF in the middle of an end tag </{tagnameOpt}>.", lineNum=s.loc(start))
         return Err(start)
     if s.config.rawHtml:
-        _, i, _ = parseWhitespace(s, i)
-    if s[i] != ">":
-        m.die(f"Garbage after the tagname in </{tagname}>.", lineNum=s.loc(start))
+        wsChars = preds.WHITESPACE_CHARS
+        while i < length and chars[i] in wsChars:
+            i += 1
+    if i >= length or chars[i] != ">":
+        m.die(f"Garbage after the tagname in </{tagnameOpt}>.", lineNum=s.loc(start))
         return Err(start)
     i += 1
-    return Ok(EndTag.fromStream(s, start, i, tagname), i)
+    return Ok(EndTag(s=s, start=start, end=i, tag=tagnameOpt), i)
 
 
 def parseComment(s: Stream, start: int) -> ResultT[Comment]:
@@ -909,8 +1035,7 @@ def isMetadataBlock(startTag: StartTag) -> bool:
     """Return True if `startTag` is a `<pre class=metadata>` or `<xmp class=metadata>` opener."""
     if startTag.tag not in ("pre", "xmp"):
         return False
-    startTag.finalize()
-    return "metadata" in startTag.classes
+    return "metadata" in startTag.getClasses()
 
 
 def parseMetadataBlockToEnd(s: Stream, start: int, startTag: StartTag, i: int) -> ResultT[RawElement]:

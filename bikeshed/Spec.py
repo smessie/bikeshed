@@ -19,7 +19,6 @@ from . import (
     biblio,
     boilerplate,
     caniuse,
-    cddl,
     cleanup,
     conditional,
     constants,
@@ -47,7 +46,11 @@ from . import (
 from . import messages as m
 
 if t.TYPE_CHECKING:
-    import widlparser
+    import types
+
+    from .idl import ast as idl_ast
+    from .idl.markers import IDLUI
+    from .idl.parser import IDLParser
 
 
 @dataclasses.dataclass
@@ -143,13 +146,18 @@ class Spec:
         self.typeExpansions: dict[str, str | None] = {}
 
         self.cachedLinksFromHref: OrderedDict[str, list[t.ElementT]] = OrderedDict()
-        self.cachedClassTests: dict[tuple[str, str], bool] = {}
-        self.cachedNormativeEls: dict[t.ElementT, bool] = {}
+        self.cachedLinkSectionNames: dict[t.ElementT, str | None] = {}
+        self.informativeClassSet: frozenset[str] = frozenset(("note", "example", "non-normative", "informative"))
 
         defaultMacro: t.Callable[[], str] = lambda: "???"
         self.macros: t.DefaultDict[str, str] = defaultdict(defaultMacro)
 
-        self.widl: widlparser.Parser = idl.getParser()
+        self._widl: IDLParser | None = None
+        self.pendingIdlBlocks: list[tuple[t.ElementT, list[t.ElementT]]] = []
+        self.pendingParsedIdlBlocks: list[tuple[t.ElementT, IDLUI, list[idl_ast.Construct]]] = []
+        self.normativeIdlBlocks: list[t.ElementT] = []
+        self.preResolvedRefs: dict[t.ElementT, refs.Ref] = {}
+        self.pendingCddlEls: list[t.ElementT] = []
 
         self.languages: dict[str, language.Language] = fetchLanguages(self.dataFile)
         self.doctypes: doctypes.DoctypeManager = fetchDoctypes(self.dataFile)
@@ -233,6 +241,9 @@ class Spec:
         self.md.fillTextMacros(self.macros, doc=self)
 
         self.md.validate(doc=self)
+        self.informativeClassSet = frozenset(
+            ("note", "example", "non-normative", "informative", *self.md.informativeClasses),
+        )
         m.retroactivelyCheckErrorLevel()
 
     def checkValidity(self) -> bool:
@@ -240,6 +251,20 @@ class Spec:
 
     def recordDependencies(self, *inputSources: InputSource.InputSource) -> None:
         self.transitiveDependencies.update(inputSources)
+
+    @property
+    def hasWidl(self) -> bool:
+        return self._widl is not None
+
+    @property
+    def widl(self) -> IDLParser:
+        if self._widl is None:
+            self._widl = idl.getParser()
+        return self._widl
+
+    @widl.setter
+    def widl(self, val: IDLParser) -> None:
+        self._widl = val
 
     def preprocess(self) -> Spec:
         self.transitiveDependencies.clear()
@@ -289,6 +314,7 @@ class Spec:
         # Build the document
         with self.timer.phase("assembleDocument: buildDocument"):
             self.document, self.head, self.body = h.buildDocument(self.nodes)
+            _disposeNodes(self.nodes)
         if self.debugPrint == "boilerplate":
             print(h.printNodeTree(self.document))  # noqa: T201
         with self.timer.phase("assembleDocument: transformDataBlocks"):
@@ -343,7 +369,11 @@ class Spec:
             admonitions.processIssuesAndExamples(self)
         with self.timer.phase("processDocument: IDL & CDDL markup"):
             idl.markupIDL(self)
-            cddl.markupCDDL(self)
+            self.pendingCddlEls.clear()
+            if h.findByClass(self, "cddl", ordered=False):
+                from . import cddl
+
+                cddl.markupCDDL(self)
             admonitions.inlineRemoteIssues(self)
             cleanup.addImageSize(self)
 
@@ -353,7 +383,10 @@ class Spec:
         with self.timer.phase("processDocument: dfns"):
             dfns.processDfns(self)
             idl.processIDL(self)
-            cddl.processCDDL(self)
+            if self.pendingCddlEls:
+                from . import cddl
+
+                cddl.processCDDL(self)
             dfns.annotateDfns(self)
         with self.timer.phase("processDocument: def tables"):
             datablocks.formatArgumentdefTables(self)
@@ -414,6 +447,46 @@ class Spec:
                 prepTR(self)
 
         return self
+
+    def __enter__(self) -> t.Self:
+        return self
+
+    def __exit__(
+        self,
+        excType: type[BaseException] | None,
+        excVal: BaseException | None,
+        excTb: types.TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Release DOM tree and index references to avoid cyclic GC overhead in multi-spec runs."""
+        doc = getattr(self, "document", None)
+        if doc is not None:
+            doc.dispose()
+        refsMgr = getattr(self, "refs", None)
+        if refsMgr is not None:
+            refsMgr.close()
+        grammars = getattr(self, "highlightGrammars", None)
+        if grammars is not None:
+            grammars.doc = None
+        nodes = getattr(self, "nodes", None)
+        if nodes:
+            _disposeNodes(nodes)
+        self._widl = None
+        for attr in (
+            "pendingIdlBlocks",
+            "pendingParsedIdlBlocks",
+            "normativeIdlBlocks",
+            "preResolvedRefs",
+            "pendingCddlEls",
+            "cachedLinksFromHref",
+            "cachedLinkSectionNames",
+            "fillContainers",
+        ):
+            container = getattr(self, attr, None)
+            if container is not None:
+                container.clear()
 
     def serialize(self) -> str | None:
         with self.timer.phase("serialize (HTML)"):
@@ -518,6 +591,7 @@ class Spec:
                     if any(input.mtime() != lastModified for input, lastModified in lastInputModified.items()):
                         m.state = m.state.replace()
                         m.say("Source file modified. Rebuilding...")
+                        self.close()
                         self.initializeState()
                         self.mdCommandLine = mdCommandLine
                         self.preprocess()
@@ -537,12 +611,12 @@ class Spec:
 
     def printTargets(self) -> None:
         exportMsg = "Exported terms:\n"
-        for el in h.findAll("[data-export]", self):
+        for el in h.findByAttr(self, "data-export"):
             for term in h.linkTextsFromElement(el):
                 exportMsg += "  " + term + "\n"
         m.say(exportMsg)
         unexportMsg = "Unexported terms:\n"
-        for el in h.findAll("[data-noexport]", self):
+        for el in h.findByAttr(self, "data-noexport"):
             for term in h.linkTextsFromElement(el):
                 unexportMsg += "  " + term + "\n"
         m.say(unexportMsg)
@@ -579,6 +653,18 @@ def defaultOutputFilename(inputFilename: str) -> str:
         return inputFilename[0:-9] + ".html"
     else:
         return "-"
+
+
+def _disposeNodes(nodes: list[h.ParserNode]) -> None:
+    """Break `StartTag <-> EndTag` cycles so parsed nodes are reclaimed immediately by refcounting."""
+    startTagCls = h.StartTag
+    endTagCls = h.EndTag
+    for node in nodes:
+        if isinstance(node, startTagCls):
+            node.endTag = None
+        elif isinstance(node, endTagCls):
+            node.startTag = None
+    nodes.clear()
 
 
 def findImplicitInputFile() -> str | None:
@@ -634,13 +720,19 @@ def fetchLanguages(dataFile: retrieve.DataFileRequester) -> dict[str, language.L
 
 
 def fetchDoctypes(dataFile: retrieve.DataFileRequester) -> doctypes.DoctypeManager:
+    requester: retrieve.DataFileRequester | None = dataFile
+    while requester is not None:
+        kdlPath = requester.path("boilerplate", "doctypes.kdl")
+        if os.path.isfile(kdlPath):
+            return doctypes.DoctypeManager.fromKdlFile(kdlPath, cachePath=requester.path("doctypes.json"))
+        requester = requester.fallback
     return doctypes.DoctypeManager.fromKdlStr(dataFile.fetch("boilerplate", "doctypes.kdl", str=True))
 
 
 def addDomintroStyles(doc: Spec) -> None:
     # Adds common WHATWG styles for domintro blocks.
 
-    if h.find(".domintro", doc) is None:
+    if not h.hasByClass(doc, "domintro"):
         return
 
     doc.extraJC.addDomintro()
@@ -648,14 +740,15 @@ def addDomintroStyles(doc: Spec) -> None:
 
 def prepTR(doc: t.SpecT) -> None:
     # Don't try and override the W3C's icon.
-    for el in h.findAll("[rel ~= 'icon']", doc):
-        h.removeNode(el)
+    for el in h.findByAttr(doc, "rel"):
+        if "icon" in (el.get("rel") or "").split():
+            el.remove()
     # Make sure the W3C stylesheet is after all other styles.
-    for el in h.findAll("link", doc):
+    for el in h.findByTag(doc, "link"):
         if el.get("href", "").startswith("https://www.w3.org/StyleSheets/TR"):
-            h.appendChild(doc.head, el)
+            doc.head.appendChild(el)
     # Ensure that all W3C links are https.
-    for el in h.findAll("a", doc):
+    for el in h.findByTag(doc, "a"):
         upgradeToHttpsDomain(el)
     # Loaded from .include files
     extensions.BSPrepTR(doc)  # type: ignore # pylint: disable=no-member

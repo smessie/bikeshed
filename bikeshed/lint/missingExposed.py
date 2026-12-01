@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import widlparser  # pylint: disable=unused-import
-
 from .. import messages as m
 from .. import t
 
@@ -18,14 +16,16 @@ def missingExposed(doc: t.SpecT) -> None:
     """
     if not doc.md.complainAbout["missing-exposed"]:
         return
+    if not doc.hasWidl:
+        return
 
     for construct in doc.widl.constructs:
         extendedAttrs: list[str]
-        if construct.extended_attributes is None:
+        if construct.extendedAttributes is None:
             extendedAttrs = []
         else:
-            extendedAttrs = [x.name for x in construct.extended_attributes if x.name is not None]
-        if construct.idl_type == "namespace":
+            extendedAttrs = [x.name for x in construct.extendedAttributes if x.name is not None]
+        if construct.idlType == "namespace":
             good = False
             for attr in extendedAttrs:
                 if attr == "Exposed":
@@ -34,8 +34,9 @@ def missingExposed(doc: t.SpecT) -> None:
             if not good:
                 m.lint(
                     f"The '{construct.name}' namespace is missing an [Exposed] extended attribute. Does it need [Exposed=Window], or something more?",
+                    lineNum=construct.nameLineNum,
                 )
-        elif construct.idl_type == "interface":
+        elif construct.idlType == "interface":
             good = False
             for attr in extendedAttrs:
                 if attr == "Exposed":
@@ -47,8 +48,9 @@ def missingExposed(doc: t.SpecT) -> None:
             if not good:
                 m.lint(
                     f"The '{construct.name}' interface is missing an [Exposed] extended attribute. Does it need [Exposed=Window], or something more?",
+                    lineNum=construct.nameLineNum,
                 )
-        elif construct.idl_type == "callback":
-            if not hasattr(construct, "interface"):
+        elif construct.idlType == "callback":
+            if getattr(construct, "interface", None) is None:
                 # Just a callback function, it's fine
                 continue

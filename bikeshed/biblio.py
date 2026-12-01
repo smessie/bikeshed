@@ -161,11 +161,11 @@ class StringBiblioEntry(BiblioEntry):
 
     def __init__(self, linkText: str, data: str, order: int = 0) -> None:
         doc = h.E.div({}, *h.parseRawHTML(data, context=f"biblio entry '{linkText}'"))
-        titleEl = h.find("cite", doc)
+        titleEl = h.findFirstByTag(doc, "cite")
         if titleEl is not None:
-            title = h.textContent(titleEl)
+            title = titleEl.textContent()
         else:
-            title = h.textContent(doc)
+            title = doc.textContent()
         super().__init__(
             linkText=linkText,
             title=title,
@@ -600,19 +600,25 @@ def dedupBiblioReferences(doc: t.SpecT) -> None:
 
 
 def processBiblioLinks(doc: t.SpecT) -> None:
-    biblioLinks = h.findAll("a[data-link-type='biblio']", doc)
+    biblioLinks = [
+        el
+        for el in h.findByAttr(doc, "data-link-type", ordered=False)
+        if el.tag == "a" and el.get("data-link-type") == "biblio"
+    ]
+    if len(biblioLinks) > 1 and doc.document.index is not None:
+        biblioLinks = doc.document.index.sortInDocumentOrder(biblioLinks)
     for el in biblioLinks:
-        if el.get("bs-lt"):
-            linkText = el.get("bs-lt", "")
+        if el.bsLt:
+            linkText = el.bsLt
         else:
-            linkText = h.textContent(el)
+            linkText = el.textContent()
         linkText = h.foldWhitespace(linkText)
         if len(linkText) == 0:
             m.die(f"Autolink {h.outerHTML(el)} has no linktext.", el=el)
         if linkText[0] == "[" and linkText[-1] == "]":
             linkText = linkText[1:-1]
 
-        refStatus = h.treeAttr(el, "bs-biblio-status") or doc.md.defaultRefStatus
+        refStatus = el.treeAttr("bs-biblio-status") or doc.md.defaultRefStatus
 
         okayToFail = el.get("bs-okay-to-fail") is not None
 
@@ -635,7 +641,7 @@ def processBiblioLinks(doc: t.SpecT) -> None:
                     el=el,
                 )
             el.tag = "span"
-            h.removeAttr(el, "data-link-type")
+            el.removeAttr("data-link-type")
             continue
 
         # Need to register that I have a preferred way to refer to this biblio,
@@ -657,6 +663,7 @@ def processBiblioLinks(doc: t.SpecT) -> None:
             # Register this as the preferred name...
             doc.refs.preferredBiblioNames[ref.linkText] = linkText
             # Use it on the current ref. Future ones will use the preferred name automatically.
+            ref.originalLinkText = ref.linkText
             ref.linkText = linkText
         registerBiblioUsage(doc, ref, el=el, type=el.get("bs-biblio-type"))
 
@@ -666,10 +673,10 @@ def processBiblioLinks(doc: t.SpecT) -> None:
         biblioDisplay = el.get("bs-biblio-display", doc.md.defaultBiblioDisplay)
         if biblioDisplay == "inline":
             if (
-                el.text == f"[{linkText}]"
+                len(el.children) == 1 and el.children[0] == f"[{linkText}]"
             ):  # False if it's already been replaced by an author supplied text using the [[FOOBAR inline|custom text]] syntax.
-                h.clearContents(el)
-                h.appendChild(el, h.E.cite(ref.title))
+                el.clearContents()
+                el.appendChild(h.E.cite(ref.title))
         else:
             if ref.title:
                 el.set("title", ref.title)

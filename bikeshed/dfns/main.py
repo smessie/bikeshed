@@ -7,13 +7,13 @@ from .. import messages as m
 
 
 def processDfns(doc: t.SpecT) -> None:
-    dfns = h.findAll(config.dfnElementsSelector, doc)
+    dfns = h.findDfns(doc)
     classifyDfns(doc, dfns)
     h.fixupIDs(doc, dfns)
-    doc.refs.addLocalDfns(doc, (dfn for dfn in dfns if dfn.get("id") is not None))
+    doc.refs.addLocalDfns(dfn for dfn in dfns if dfn.get("id") is not None)
 
 
-def determineDfnType(doc: t.SpecT, dfn: t.ElementT, inferCSS: bool = False) -> str:
+def determineDfnType(doc: t.SpecT, dfn: t.ElementT, inferCSS: bool = False) -> str:  # pylint: disable=unused-argument
     # 1. Look at data-dfn-type
     if dfn.get("data-dfn-type"):
         return t.cast(str, dfn.get("data-dfn-type"))
@@ -24,25 +24,22 @@ def determineDfnType(doc: t.SpecT, dfn: t.ElementT, inferCSS: bool = False) -> s
             if id.startswith(prefix):
                 return type
     # 3. Look for a class or data-dfn-type on the ancestors
-    for ancestor in dfn.iterancestors():
+    for ancestor in dfn.iterAncestors():
         if ancestor.get("data-dfn-type"):
             return t.cast(str, ancestor.get("data-dfn-type"))
-        for cls, type in config.dfnClassToType.items():
-            if h.hasClass(doc, ancestor, cls):
-                return type
-            if h.hasClass(doc, ancestor, "idl") and not h.hasClass(doc, ancestor, "extract"):
+        if ancestor.classes:
+            ancClasses = ancestor.classes
+            for cls, type in config.dfnClassToType.items():
+                if cls in ancClasses:
+                    return type
+            if "idl" in ancClasses and "extract" not in ancClasses:
                 return "interface"
     # 4. Introspect on the text
     if inferCSS:
-        text = h.textContent(dfn)
+        text = dfn.textContent()
         if text[0:1] == "@":
             return "at-rule"
-        if (
-            len(dfn) == 1
-            and dfn[0].get("data-link-type") == "maybe"
-            and h.emptyText(dfn.text)
-            and h.emptyText(dfn[0].tail)
-        ):
+        if (onlyChild := dfn.hasOnlyChild()) is not None and onlyChild.get("data-link-type") == "maybe":
             return "value"
         if text[0:1] == "<" and text[-1:] == ">":
             if "[" in text and "]" in text:
@@ -87,7 +84,7 @@ def classifyDfns(doc: t.SpecT, dfns: list[t.ElementT]) -> None:
         if dfnType not in config.dfnTypes:
             m.die(f"Unknown dfn type '{dfnType}':\n{h.outerHTML(el)}", el=el)
             continue
-        dfnFor = h.treeAttr(el, "data-dfn-for")
+        dfnFor = el.treeAttr("data-dfn-for")
         primaryDfnText = h.firstLinkTextFromElement(el)
         if primaryDfnText is None:
             m.die(f"Dfn has no linking text:\n{h.outerHTML(el)}", el=el)
@@ -137,9 +134,9 @@ def classifyDfns(doc: t.SpecT, dfns: list[t.ElementT]) -> None:
                     primaryDfnText = match.group(1) + "()"
                     el.set("data-lt", primaryDfnText)
                 elif dfnType in config.idlTypes:
-                    # IDL methodish construct, ask the widlparser what it should have.
+                    # IDL methodish construct, ask the WebIDL parser what it should have.
                     # If the method isn't in any IDL, this tries its best to normalize it anyway.
-                    names = list(doc.widl.normalized_method_names(primaryDfnText, el.get("data-dfn-for")))
+                    names = list(doc.widl.normalizedMethodNames(primaryDfnText, el.get("data-dfn-for")))
                     primaryDfnText = names[0]
                     el.set("data-lt", "|".join(names))
                 else:
@@ -154,10 +151,9 @@ def classifyDfns(doc: t.SpecT, dfns: list[t.ElementT]) -> None:
             parentFor = parent.get("data-dfn-for")
             if parent.get("data-dfn-type") in config.functionishTypes and parentFor is not None:
                 dfnFor = ", ".join(
-                    parentFor + "/" + name
-                    for name in doc.widl.normalized_method_names(h.textContent(parent), parentFor)
+                    parentFor + "/" + name for name in doc.widl.normalizedMethodNames(parent.textContent(), parentFor)
                 )
-            elif h.treeAttr(el, "data-dfn-for") is None:
+            elif el.treeAttr("data-dfn-for") is None:
                 m.die(
                     f"'argument' dfns need to specify what they're for, or have it be inferrable from their parent. Got:\n{h.outerHTML(el)}",
                     el=el,
@@ -219,7 +215,7 @@ def classifyDfns(doc: t.SpecT, dfns: list[t.ElementT]) -> None:
             el.set("data-lt", primaryDfnText)
         # Push export/noexport down to the definition
         if el.get("data-export") is None and el.get("data-noexport") is None:
-            attr, _ = h.closestAttr(el, "data-export", "data-noexport")
+            attr, _ = el.closestAttr("data-export", "data-noexport")
             if attr is not None:
                 el.set(attr, "")
             else:
@@ -231,10 +227,10 @@ def classifyDfns(doc: t.SpecT, dfns: list[t.ElementT]) -> None:
         # and doesn't already have a sole <code> child,
         # wrap the contents in a <code>.
         if config.linkTypeIn(dfnType, "codelike"):
-            child = h.hasOnlyChild(el)
+            child = el.hasOnlyChild()
             if child is not None and child.tag == "code":
                 continue
             if el.tag in h.HEADING_ELEMENTS:
                 # Don't wrap headings, it looks bad.
                 continue
-            h.wrapContents(el, h.E.code({"bs-nohighlight": ""}))
+            el.wrapContents(h.E.code({"bs-nohighlight": ""}))

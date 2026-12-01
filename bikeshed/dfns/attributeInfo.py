@@ -15,11 +15,14 @@ def annotateDfns(doc: t.SpecT) -> None:
 def addAttributeInfoSpans(doc: t.SpecT) -> None:
     # <dt><dfn attribute> automatically gets a <span attribute-info> appended to it
     # (and same for <dfn dict-member> and <span dict-member-info>).
-    for dt in h.findAll("dt", doc):
-        dfn = h.find("dfn", dt)
+    for dt in h.findByTag(doc, "dt"):
+        dfn = h.findFirstByTag(dt, "dfn")
         if dfn is None:
             continue
-        if h.find("span[bs-attribute-info], span[bs-dict-member-info]", dt) is not None:
+        if any(
+            el.rareBs is not None and ("bs-attribute-info" in el.rareBs or "bs-dict-member-info" in el.rareBs)
+            for el in dt.iterElements("span")
+        ):
             # Already has a span, nothing to add
             continue
         dfnType = dfn.get("data-dfn-type")
@@ -38,14 +41,26 @@ def addAttributeInfoSpans(doc: t.SpecT) -> None:
         if dfn.get("data-dfn-for"):
             spanFor = dfn.get("data-dfn-for", "") + "/" + spanFor
         # If there's whitespace after the dfn, clear it out
-        if h.emptyText(dfn.tail, wsAllowed=True):
-            dfn.tail = None
-        h.insertAfter(dfn, ", ", h.E.span({attrName: "", "bs-for": spanFor}))
+        dfn.removeTrailingWhitespaceSibling()
+        dfn.insertAfterText(", ", h.E.span({attrName: "", "bs-for": spanFor}))
 
 
 def fillAttributeInfoSpans(doc: t.SpecT) -> None:
-    for el in h.findAll("span[bs-attribute-info], span[bs-dict-member-info]", doc):
-        if not h.isEmpty(el):
+    idx = doc.document.index
+    assert idx is not None
+    candidates: dict[t.ElementT, None] = {}
+    if b := idx.byBs.get("bs-attribute-info"):
+        candidates.update(b)
+    if b := idx.byBs.get("bs-dict-member-info"):
+        candidates.update(b)
+    if not candidates:
+        return
+    spans = [el for el in idx.sortInDocumentOrder(candidates) if el.tag == "span"]
+    if not spans:
+        return
+
+    for el in spans:
+        if not el.isEmpty():
             # Manually filled, bail
             return
 
@@ -53,7 +68,7 @@ def fillAttributeInfoSpans(doc: t.SpecT) -> None:
         if info is None:
             continue
 
-        h.appendChild(el, *htmlFromInfo(info))
+        el.appendChild(*htmlFromInfo(info))
 
 
 @dataclasses.dataclass
@@ -64,7 +79,10 @@ class TargetInfo:
     default: str | None = None
 
 
-def getTargetInfo(doc: t.SpecT, el: t.ElementT) -> TargetInfo | None:
+def getTargetInfo(
+    doc: t.SpecT,
+    el: t.ElementT,
+) -> TargetInfo | None:
     if el.get("bs-attribute-info") is not None:
         refType = "attribute"
     else:
@@ -75,16 +93,12 @@ def getTargetInfo(doc: t.SpecT, el: t.ElementT) -> TargetInfo | None:
         m.die("Missing for='' reference in attribute info span.", el=el)
         return None
     if "/" in referencedAttribute:
-        interface, referencedAttribute = referencedAttribute.split("/")
-        targets = h.findAll(
-            'a[data-link-type={2}][bs-lt="{0}"][bs-link-for="{1}"]'.format(referencedAttribute, interface, refType),
-            doc,
-        )
+        interface, referencedAttribute = referencedAttribute.split("/", 1)
+        containerName: str | None = interface
     else:
-        targets = h.findAll(
-            f'a[data-link-type={refType}][bs-lt="{referencedAttribute}"]',
-            doc,
-        )
+        containerName = None
+
+    targets = doc.widl.findTypedMembers(refType, referencedAttribute, containerName) if doc.hasWidl else []
 
     if len(targets) == 0:
         m.die(f"Couldn't find target {referencedAttribute} '{refType}':\n{h.outerHTML(el)}", el=el)
@@ -94,16 +108,7 @@ def getTargetInfo(doc: t.SpecT, el: t.ElementT) -> TargetInfo | None:
         return None
 
     target = targets[0]
-
-    type = target.get("bs-type", "").strip()
-    if type.endswith("?"):
-        nullable = True
-        type = type[:-1]
-    else:
-        nullable = False
-    default = target.get("bs-default")
-    readonly = target.get("bs-readonly") is not None
-    return TargetInfo(type, nullable, readonly, default)
+    return TargetInfo(*target.targetInfoFields())
 
 
 def htmlFromInfo(info: TargetInfo) -> list[t.NodeT]:

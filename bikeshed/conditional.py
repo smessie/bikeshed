@@ -27,13 +27,31 @@ from . import messages as m
 
 
 def processConditionals(doc: t.SpecT, container: t.ElementT | None = None) -> None:
-    for el in h.findAll("[bs-include-if], [bs-exclude-if], if-wrapper", container if container is not None else doc):
-        if el.tag == "if-wrapper" and not h.hasAnyAttr(el, "bs-include-if", "bs-exclude-if"):
+    if container is None:
+        idx = doc.document.index
+        assert idx is not None
+        candidates: dict[t.ElementT, None] = {}
+        if b := idx.byBs.get("bs-include-if"):
+            candidates.update(b)
+        if b := idx.byBs.get("bs-exclude-if"):
+            candidates.update(b)
+        if b := idx.byTag.get("if-wrapper"):
+            candidates.update(b)
+        els = idx.sortInDocumentOrder(candidates)
+    else:
+        els = [
+            el
+            for el in container.iterElements()
+            if el.tag == "if-wrapper"
+            or (el.rareBs is not None and ("bs-include-if" in el.rareBs or "bs-exclude-if" in el.rareBs))
+        ]
+    for el in els:
+        if el.tag == "if-wrapper" and not el.hasAnyAttr("bs-include-if", "bs-exclude-if"):
             m.die(
                 "<if-wrapper> elements must have an include-if and/or exclude-if attribute.",
                 el=el,
             )
-            h.removeNode(el)
+            el.remove()
             continue
 
         removeEl = False
@@ -45,16 +63,16 @@ def processConditionals(doc: t.SpecT, container: t.ElementT | None = None) -> No
                 removeEl = True
 
         if removeEl:
-            h.removeNode(el)
+            el.remove()
             continue
 
         if el.tag == "if-wrapper":
             # Passed the tests, so just remove the wrapper
-            h.replaceNode(el, *h.childNodes(el, clear=True))
+            el.replaceWith(*el.childNodes(clear=True))
             continue
 
         # Remove so repeated processConditionals() passes don't re-evaluate this element.
-        h.removeAttr(el, "bs-include-if", "bs-exclude-if")
+        el.removeAttr("bs-include-if", "bs-exclude-if")
 
 
 def evalConditions(doc: t.SpecT, el: t.ElementT, conditionString: str) -> t.Generator[bool, None, None]:
@@ -69,7 +87,7 @@ def evalConditions(doc: t.SpecT, el: t.ElementT, conditionString: str) -> t.Gene
             else:
                 yield False
         elif cond.type == "boilerplate":
-            yield (h.find(f'[bs-boilerplate="{h.escapeCSSIdent(cond.value)}"]', doc) is not None)
+            yield h.hasByBsValue(doc, "bs-boilerplate", cond.value)
         else:
             m.die(
                 f"Program error, some type of include/exclude-if condition wasn't handled: '{cond!r}'. Please report!",

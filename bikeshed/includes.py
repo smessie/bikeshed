@@ -16,15 +16,17 @@ def processInclusions(doc: t.SpecT) -> None:
         if iters > 1000:
             m.die("Looked for include-blocks more than 1000 times, something is wrong.")
             return
-        els = h.findAll("pre.include", doc)
+        els = [el for el in h.findByClass(doc, "include") if el.tag == "pre"]
         if not els:
             break
         for el in els:
             handleBikeshedInclude(el, doc)
-    for el in h.findAll("pre.include-code", doc):
-        handleCodeInclude(el, doc)
-    for el in h.findAll("pre.include-raw", doc):
-        handleRawInclude(el, doc)
+    for el in h.findByClass(doc, "include-code"):
+        if el.tag == "pre":
+            handleCodeInclude(el, doc)
+    for el in h.findByClass(doc, "include-raw"):
+        if el.tag == "pre":
+            handleRawInclude(el, doc)
 
 
 def handleBikeshedInclude(el: t.ElementT, doc: t.SpecT) -> None:
@@ -40,18 +42,18 @@ def handleBikeshedInclude(el: t.ElementT, doc: t.SpecT) -> None:
         includedInputSource = doc.inputSource.relative(path)
         if includedInputSource is None:
             m.die(f"Tried to include a file at '{path}', but the current input type can't resolve relative paths.")
-            h.removeNode(el)
+            el.remove()
             return
         doc.recordDependencies(includedInputSource)
         try:
             content = includedInputSource.read().content
         except FileNotFoundError:
             m.die(f"Couldn't find include file '{path}'.", el=el)
-            h.removeNode(el)
+            el.remove()
             return
         except Exception as err:
             m.die(f"Couldn't find include file '{path}'. Error was:\n{err}", el=el)
-            h.removeNode(el)
+            el.remove()
             return
         # hash the content + path together for identity
         # can't use just path, because they're relative; including "foo/bar.txt" might use "foo/bar.txt" further nested
@@ -63,14 +65,14 @@ def handleBikeshedInclude(el: t.ElementT, doc: t.SpecT) -> None:
             if hash in hashAttr:
                 # WHOOPS
                 m.die(f"Include loop detected - “{path}” is included in itself.", el=el)
-                h.removeNode(el)
+                el.remove()
                 return
             hash += " " + hashAttr
         depth = int(el.get("bs-depth") or "0")
         if depth > 100:
             # Just in case you slip past the nesting restriction
             m.die("Nesting depth > 100, literally wtf are you doing.", el=el)
-            h.removeNode(el)
+            el.remove()
             return
         parseConfig = h.ParseConfig.fromSpec(
             doc,
@@ -80,17 +82,17 @@ def handleBikeshedInclude(el: t.ElementT, doc: t.SpecT) -> None:
         nodes = h.nodesFromHtml(content, parseConfig, context=el, blockMarkdown=True)
         subtree = h.buildFragment(nodes)
         datablocks.transformDataBlocks(doc, subtree)
-        for childInclude in h.findAll("pre.include", subtree):
-            childInclude.set("bs-hash", hash)
-            childInclude.set("bs-depth", str(depth + 1))
-        h.replaceNode(el, subtree)
-        h.replaceWithContents(subtree)
+        for childInclude in subtree.iterElements("pre"):
+            if childInclude.hasClass("include"):
+                childInclude.set("bs-hash", hash)
+                childInclude.set("bs-depth", str(depth + 1))
+        el.replaceWith(*subtree.clearChildren())
     else:
         m.die(
             "Whoops, an include block didn't get parsed correctly, so I can't include anything.",
             el=el,
         )
-        h.removeNode(el)
+        el.remove()
         return
 
 
@@ -100,23 +102,23 @@ def handleCodeInclude(el: t.ElementT, doc: t.SpecT) -> None:
             "Whoops, an include-code block didn't get parsed correctly, so I can't include anything.",
             el=el,
         )
-        h.removeNode(el)
+        el.remove()
         return
     includedInputSource = doc.inputSource.relative(path)
     if includedInputSource is None:
         m.die(f"Tried to include a file at '{path}', but the current input type can't resolve relative paths.")
-        h.removeNode(el)
+        el.remove()
         return
     doc.recordDependencies(includedInputSource)
     try:
         lines = includedInputSource.read().lines
     except FileNotFoundError:
         m.die(f"Couldn't find include-code file '{path}'.", el=el)
-        h.removeNode(el)
+        el.remove()
         return
     except Exception as err:
         m.die(f"Couldn't find include-code file '{path}'. Error was:\n{err}", el=el)
-        h.removeNode(el)
+        el.remove()
         return
     if el.get("bs-code-show"):
         codeShow = el.get("bs-code-show")
@@ -137,7 +139,7 @@ def handleCodeInclude(el: t.ElementT, doc: t.SpecT) -> None:
                     # If manually overridden, leave it alone,
                     # but otherwise DWIM.
                     el.set("bs-line-start", str(start))
-    h.appendChild(el, *lines, allowEmpty=True)
+    el.appendChild(*lines, allowEmpty=True)
 
 
 def handleRawInclude(el: t.ElementT, doc: t.SpecT) -> None:
@@ -146,28 +148,28 @@ def handleRawInclude(el: t.ElementT, doc: t.SpecT) -> None:
             "Whoops, an include-raw block didn't get parsed correctly, so I can't include anything.",
             el=el,
         )
-        h.removeNode(el)
+        el.remove()
         return
     includedInputSource = doc.inputSource.relative(path)
     if includedInputSource is None:
         m.die(f"Tried to include a file at '{path}', but the current input type can't resolve relative paths.")
-        h.removeNode(el)
+        el.remove()
         return
     doc.recordDependencies(includedInputSource)
     try:
         content = includedInputSource.read().content
     except FileNotFoundError:
         m.die(f"Couldn't find include-raw file '{path}'.", el=el)
-        h.removeNode(el)
+        el.remove()
         return
     except Exception as err:
         m.die(f"Couldn't find include-raw file '{path}'. Error was:\n{err}", el=el)
-        h.removeNode(el)
+        el.remove()
         return
     elLine = h.approximateLineNumber(el)
     rawContext = f"file '{path}' (included by an include-raw block on line {elLine})" if elLine else f"file '{path}'"
     subtree = h.parseRawHTML(content, context=rawContext)
-    h.replaceNode(el, *subtree)
+    el.replaceWith(*subtree)
 
 
 if t.TYPE_CHECKING:

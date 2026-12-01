@@ -10,26 +10,32 @@ def unusedInternalDfns(doc: t.SpecT) -> None:
     If you don't actually *use* a noexport dfn, that's probably an error.
     In particular, this'll probably help find *untagged* dfns that are defaulting to noexport.
     """
-    noexportDfns = [el for el in h.findAll(config.dfnElementsSelector, doc) if warnAboutUnused(el)]
+    noexportDfns = [el for el in h.findDfns(doc) if warnAboutUnused(el)]
+    if not noexportDfns:
+        return
 
-    localHrefs = [el.get("href", "")[1:] for el in h.findAll("a", doc) if local(doc, el)]
+    hasIndex = h.hasByClass(doc, "index")
+    localHrefs: set[str] = set()
+    for el in h.findByTag(doc, "a", ordered=False):
+        attrs = el.attrs
+        if attrs is None:
+            continue
+        href = attrs.get("href")
+        if href is None or not href.startswith("#"):
+            continue
+        if el.classes is not None and "self-link" in el.classes:
+            continue
+        if hasIndex and el.hasAncestorClass("index"):
+            continue
+        localHrefs.add(href[1:])
 
     for el in noexportDfns:
         if el.get("id") not in localHrefs:
             m.lint(
-                f"Unexported dfn for '{h.textContent(el)}' that's not referenced locally - did you mean to export it?",
+                f"Unexported dfn for '{el.textContent()}' that's not referenced locally - did you mean to export it?",
                 el=el,
             )
 
 
 def warnAboutUnused(el: t.ElementT) -> bool:
     return el.get("data-noexport") == "by-default" and el.get("data-dfn-type") not in config.unexportedIgnorableTypes
-
-
-def local(doc: t.SpecT, el: t.ElementT) -> bool:
-    return (
-        el.get("href") is not None
-        and el.get("href", "").startswith("#")
-        and not h.hasClass(doc, el, "self-link")
-        and h.closestAncestor(el, lambda x: h.hasClass(doc, x, "index")) is None
-    )

@@ -40,6 +40,21 @@ class WptTitle:
         )
 
 
+def _adjacentOnlyWhitespace(prevEl: t.ElementT, el: t.ElementT) -> bool:
+    if prevEl.nextSiblingElement() is not el:
+        return False
+    parent = prevEl.parent
+    if parent is None:
+        return False
+    children = parent.children
+    idx = children.index(prevEl)
+    if idx + 1 < len(children) and children[idx + 1] is el:
+        return True
+    if idx + 2 < len(children) and isinstance(children[idx + 1], str) and children[idx + 2] is el:
+        return children[idx + 1].isspace()  # type: ignore[union-attr]
+    return False
+
+
 def processWptElements(doc: t.SpecT) -> None:
     pathPrefix = doc.md.wptPathPrefix
 
@@ -48,7 +63,7 @@ def processWptElements(doc: t.SpecT) -> None:
     testData = loadTestData(doc)
     prefixPreloaded = False
     # <wpt> elements
-    wptElements = h.findAll("wpt", doc)
+    wptElements = h.findByTag(doc, "wpt")
     seenTestNames: set[str] = set()
     prevEl = None
     for el in wptElements:
@@ -71,10 +86,10 @@ def processWptElements(doc: t.SpecT) -> None:
                 if not atLeastOneVisibleTest and not isHidden:
                     atLeastOneVisibleTest = True
         if isHidden or doc.md.wptDisplay == "none":
-            h.removeNode(el)
+            el.remove()
         else:
             title = WptTitle.fromEl(el)
-            if prevEl is not None and prevEl.getnext() is el and (prevEl.tail is None or prevEl.tail.strip() == ""):
+            if prevEl is not None and _adjacentOnlyWhitespace(prevEl, el):
                 appendTestList(
                     doc,
                     prevEl,
@@ -82,7 +97,7 @@ def processWptElements(doc: t.SpecT) -> None:
                     testData=testData,
                     title=title,
                 )
-                h.removeNode(el)
+                el.remove()
             else:
                 createHTML(
                     doc,
@@ -94,7 +109,7 @@ def processWptElements(doc: t.SpecT) -> None:
                 prevEl = el
 
     # <wpt-rest> elements
-    wptRestElements = h.findAll("wpt-rest", doc)
+    wptRestElements = h.findByTag(doc, "wpt-rest")
     if wptRestElements:
         if len(wptRestElements) > 1:
             m.die(f"Only one <wpt-rest> element allowed per document, you have {len(wptRestElements)}.")
@@ -162,17 +177,17 @@ def createHTML(
     title: WptTitle | None = None,
 ) -> None:
     if doc.md.wptDisplay == "none":
-        h.removeNode(blockEl)
+        blockEl.remove()
     elif doc.md.wptDisplay in ("inline", "open", "closed"):
         blockEl.tag = "details"
-        h.addClass(doc, blockEl, "wpt-tests-block")
-        h.removeAttr(blockEl, "title")
+        blockEl.addClass("wpt-tests-block")
+        blockEl.removeAttr("title")
         blockEl.set("lang", "en")
         blockEl.set("dir", "ltr")
         if doc.md.wptDisplay in ("open", "inline"):
             blockEl.set("open", "")
-        h.clearContents(blockEl)
-        h.appendChild(blockEl, h.E.summary(_t("Tests")))
+        blockEl.clearContents()
+        blockEl.appendChild(h.E.summary(_t("Tests")))
         appendTestList(
             doc,
             blockEl,
@@ -193,9 +208,9 @@ def appendTestList(
     title: WptTitle | None = None,
 ) -> None:
     if title is not None:
-        h.appendChild(blockEl, title.toElement(doc))
+        blockEl.appendChild(title.toElement(doc))
     testListEl = h.E.ul({"class": "wpt-tests-list"})
-    h.appendChild(blockEl, testListEl)
+    blockEl.appendChild(testListEl)
     if testNames:
         liveTestLabel = _t("(live test)")
         sourceLabel = _t("(source)")
@@ -217,7 +232,7 @@ def appendTestList(
                             testName,
                         ),
                     )
-                    h.appendChild(testListEl, singleTestEl)
+                    testListEl.appendChild(singleTestEl)
                     continue
                 else:
                     m.warn(f"Cannot find '{testName}' in the test data.")
@@ -294,13 +309,13 @@ def appendTestList(
                     f"Programming error, the test {testName} is of type {testType}, which I don't know how to render. Please report this!",
                 )
                 continue
-            h.appendChild(testListEl, singleTestEl)
+            testListEl.appendChild(singleTestEl)
     if title:
-        h.appendChild(blockEl, h.E.hr())
+        blockEl.appendChild(h.E.hr())
 
 
 def testNamesFromEl(el: t.ElementT, pathPrefix: str | None = None) -> list[str]:
-    text = h.textContent(el)
+    text = el.textContent()
     if not text:
         return []
     testNames = []

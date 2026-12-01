@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 
-from . import config, constants, printjson, template, update
+from . import config, constants
 from . import messages as m
+from .update.mode import UpdateMode
 
 
 def main() -> None:
@@ -275,18 +275,18 @@ def main() -> None:
         "--skip-manifest",
         dest="updateMode",
         action="store_const",
-        const=update.UpdateMode.MANUAL,
+        const=UpdateMode.MANUAL,
         help="Forces Bikeshed to do a full update manually, rather than using the manifest to get the preprocessed update (which can be several minutes old).",
     )
     updateModeGroup.add_argument(
         "--force-manifest",
         dest="updateMode",
         action="store_const",
-        const=update.UpdateMode.MANIFEST | update.UpdateMode.FORCE,
+        const=UpdateMode.MANIFEST | UpdateMode.FORCE,
         help="Force a manifest-based update even if local manifest data is more recent than the remote manifest.",
     )
     updateModeGroup.set_defaults(
-        updateMode=update.UpdateMode.BOTH,
+        updateMode=UpdateMode.BOTH,
     )
     updateParser.add_argument("--anchors", action="store_true", help="Download crossref anchor data.")
     updateParser.add_argument("--backrefs", action="store_true", help="Download link backref data.")
@@ -399,33 +399,44 @@ def main() -> None:
         action="store_true",
         help="Rebase the specified files. (Defaults to rebasing all tests if no filters are specified.)",
     )
-    testScopeGroup = testParser.add_mutually_exclusive_group()
-    testScopeGroup.add_argument(
-        "--all",
-        dest="manualOnly",
-        action="store_false",
-        help="Run all tests, including both manual tests and the real-world files in the repo.",
+    testParser.add_argument(
+        "--unit",
+        dest="groupNames",
+        action="append_const",
+        const="UNIT",
+        help="Include the Python unit tests in tests/unit/.",
     )
-    testScopeGroup.add_argument(
+    testParser.add_argument(
         "--manual",
-        dest="manualOnly",
-        action="store_true",
-        help="Skip testing the real-world files in the repo, and only run the manually-written ones. (Default if no filters are specified.)",
-    )
-    testScopeGroup.set_defaults(manualOnly=None)
-    testParser.add_argument(
-        "--folder",
-        dest="folders",
-        default=None,
-        nargs="+",
-        help="Only run tests whose paths contain any of these folder names.",
+        dest="groupNames",
+        action="append_const",
+        const="MANUAL",
+        help="Include the manually-written spec tests in tests/manual/.",
     )
     testParser.add_argument(
+        "--integration",
+        dest="groupNames",
+        action="append_const",
+        const="INTEGRATION",
+        help="Include the real-world spec tests in tests/github/.",
+    )
+    testParser.add_argument(
+        "--all",
+        dest="groupNames",
+        action="append_const",
+        const="ALL",
+        help="Run all test groups (unit, manual, and integration).",
+    )
+    testParser.set_defaults(groupNames=[])
+    testParser.add_argument(
+        "--filter",
         "--file",
-        dest="files",
+        "--folder",
+        dest="filters",
         default=None,
         nargs="+",
-        help="Only run tests whose filenames contain any of these strings as substrings.",
+        action="extend",
+        help="Only run tests whose folder, filename, or unit test name contains any of these substrings. (--file and --folder are legacy synonyms.)",
     )
     testParser.add_argument(
         "--profile",
@@ -542,24 +553,20 @@ def main() -> None:
         help="Profile test runs instead of a spec.",
     )
     profileParser.add_argument(
+        "--filter",
         "--file",
-        dest="testFiles",
-        nargs="+",
-        default=None,
-        help="When profiling tests, only run tests whose filenames match any of these strings.",
-    )
-    profileParser.add_argument(
         "--folder",
-        dest="testFolders",
+        dest="testFilters",
         nargs="+",
+        action="extend",
         default=None,
-        help="When profiling tests, only run tests in these folders.",
+        help="When profiling tests, only run tests whose folder, filename, or unit test name contains any of these substrings. (--file and --folder are legacy synonyms.)",
     )
     profileParser.add_argument(
         "--command",
         dest="command",
         default=None,
-        help="Profile another Bikeshed command string (e.g. 'test --file 001').",
+        help="Profile another Bikeshed command string (e.g. 'test --filter 001').",
     )
     profileParser.add_argument(
         "--synthetic",
@@ -637,7 +644,9 @@ def main() -> None:
     m.printOpener()
 
     if options.subparserName in ("spec", "echnida", "watch", "serve", "refs"):
-        updateMode = update.UpdateMode.NONE if options.skipUpdate else update.UpdateMode.BOTH
+        from . import update
+
+        updateMode = UpdateMode.NONE if options.skipUpdate else UpdateMode.BOTH
         update.fixupDataFiles(updateMode=updateMode)
     if options.subparserName == "update":
         handleUpdate(options)
@@ -672,6 +681,8 @@ def main() -> None:
 
 
 def handleUpdate(options: argparse.Namespace) -> None:
+    from . import update
+
     update.update(
         anchors=options.anchors,
         backrefs=options.backrefs,
@@ -688,86 +699,95 @@ def handleUpdate(options: argparse.Namespace) -> None:
 
 
 def handleSpec(options: argparse.Namespace, extras: list[str]) -> None:
+    import gc
+
     from . import metadata
     from .Spec import Spec
 
-    doc = Spec(
-        inputFilename=options.infile,
-        debug=options.debug,
-        debugPrint=options.debugPrint,
-        token=options.ghToken,
-        lineNumbers=options.lineNumbers,
-    )
-    if not doc.valid:
-        m.die("Spec is in an invalid state; exitting.")
-        return
-    doc.mdCommandLine = metadata.fromCommandLine(extras)
-    if options.errorLevel:
-        doc.mdCommandLine.addData("Die On", options.errorLevel)
-    if options.errorTiming:
-        doc.mdCommandLine.addData("Die When", options.errorTiming)
-    if options.byos:
-        doc.mdCommandLine.addData("Group", "byos")
-    doc.preprocess()
-    doc.finish(outputFilename=options.outfile)
+    # Avoid ~50ms of cyclic GC pauses during one-shot builds; `Spec.__exit__` breaks DOM/Spec cycles.
+    gcWasEnabled = gc.isenabled()
+    gc.disable()
+    try:
+        with Spec(
+            inputFilename=options.infile,
+            debug=options.debug,
+            debugPrint=options.debugPrint,
+            token=options.ghToken,
+            lineNumbers=options.lineNumbers,
+        ) as doc:
+            if not doc.valid:
+                m.die("Spec is in an invalid state; exitting.")
+                return
+            doc.mdCommandLine = metadata.fromCommandLine(extras)
+            if options.errorLevel:
+                doc.mdCommandLine.addData("Die On", options.errorLevel)
+            if options.errorTiming:
+                doc.mdCommandLine.addData("Die When", options.errorTiming)
+            if options.byos:
+                doc.mdCommandLine.addData("Group", "byos")
+            doc.preprocess()
+            doc.finish(outputFilename=options.outfile)
+    finally:
+        if gcWasEnabled:
+            gc.enable()
 
 
 def handleEchidna(options: argparse.Namespace, extras: list[str]) -> None:
     from . import metadata, publish
     from .Spec import Spec
 
-    doc = Spec(inputFilename=options.infile, token=options.ghToken)
-    if not doc.valid:
-        m.die("Spec is in an invalid state; exitting.")
-        return
-    doc.mdCommandLine = metadata.fromCommandLine(extras)
-    doc.mdCommandLine.addData("Prepare For TR", "yes")
-    doc.preprocess()
-    addDirs = [] if options.selfContained else options.additionalDirectories
-    if options.justTar:
-        tarBytes = publish.prepareTar(doc, additionalDirectories=addDirs)
-        sys.stdout.buffer.write(tarBytes)
-    else:
-        publish.publishEchidna(
-            doc,
-            username=options.un,
-            password=options.pw,
-            decision=options.decision,
-            additionalDirectories=addDirs,
-            cc=options.cc,
-            editorial=options.editorial,
-            timeout=options.timeout,
-        )
+    with Spec(inputFilename=options.infile, token=options.ghToken) as doc:
+        if not doc.valid:
+            m.die("Spec is in an invalid state; exitting.")
+            return
+        doc.mdCommandLine = metadata.fromCommandLine(extras)
+        doc.mdCommandLine.addData("Prepare For TR", "yes")
+        doc.preprocess()
+        addDirs = [] if options.selfContained else options.additionalDirectories
+        if options.justTar:
+            tarBytes = publish.prepareTar(doc, additionalDirectories=addDirs)
+            sys.stdout.buffer.write(tarBytes)
+        else:
+            publish.publishEchidna(
+                doc,
+                username=options.un,
+                password=options.pw,
+                decision=options.decision,
+                additionalDirectories=addDirs,
+                cc=options.cc,
+                editorial=options.editorial,
+                timeout=options.timeout,
+            )
 
 
 def handleWatch(options: argparse.Namespace, extras: list[str]) -> None:
     from . import metadata
     from .Spec import Spec
 
-    doc = Spec(inputFilename=options.infile, token=options.ghToken)
-    if not doc.valid:
-        m.die("Spec is in an invalid state; exitting.")
-        return
-    doc.mdCommandLine = metadata.fromCommandLine(extras)
-    if options.byos:
-        doc.mdCommandLine.addData("Group", "byos")
-    doc.watch(outputFilename=options.outfile)
+    with Spec(inputFilename=options.infile, token=options.ghToken) as doc:
+        if not doc.valid:
+            m.die("Spec is in an invalid state; exitting.")
+            return
+        doc.mdCommandLine = metadata.fromCommandLine(extras)
+        if options.byos:
+            doc.mdCommandLine.addData("Group", "byos")
+        doc.watch(outputFilename=options.outfile)
 
 
 def handleServe(options: argparse.Namespace, extras: list[str]) -> None:
     from . import metadata
     from .Spec import Spec
 
-    doc = Spec(inputFilename=options.infile, token=options.ghToken)
-    if not doc.valid:
-        m.die("Spec is in an invalid state; exitting.")
-        return
-    doc.mdCommandLine = metadata.fromCommandLine(extras)
-    # Can't have an error killing the watcher
-    doc.mdCommandLine.addData("Die On", "nothing")
-    if options.byos:
-        doc.mdCommandLine.addData("Group", "byos")
-    doc.watch(outputFilename=options.outfile, port=int(options.port))
+    with Spec(inputFilename=options.infile, token=options.ghToken) as doc:
+        if not doc.valid:
+            m.die("Spec is in an invalid state; exitting.")
+            return
+        doc.mdCommandLine = metadata.fromCommandLine(extras)
+        # Can't have an error killing the watcher
+        doc.mdCommandLine.addData("Die On", "nothing")
+        if options.byos:
+            doc.mdCommandLine.addData("Group", "byos")
+        doc.watch(outputFilename=options.outfile, port=int(options.port))
 
 
 def handleDebug(options: argparse.Namespace, extras: list[str]) -> None:
@@ -777,71 +797,79 @@ def handleDebug(options: argparse.Namespace, extras: list[str]) -> None:
     m.state.dieOn = "nothing"
     m.state.printOn = "fatal"
     if options.printExports:
-        doc = Spec(inputFilename=options.infile)
-        doc.mdCommandLine = metadata.fromCommandLine(extras)
-        doc.preprocess()
-        doc.printTargets()
+        with Spec(inputFilename=options.infile) as doc:
+            doc.mdCommandLine = metadata.fromCommandLine(extras)
+            doc.preprocess()
+            doc.printTargets()
     elif options.jsonCode:
-        doc = Spec(inputFilename=options.infile)
-        doc.mdCommandLine = metadata.fromCommandLine(extras)
-        doc.preprocess()
-        exec(f"print(config.printjson({options.jsonCode}))")
+        with Spec(inputFilename=options.infile) as doc:
+            doc.mdCommandLine = metadata.fromCommandLine(extras)
+            doc.preprocess()
+            exec(f"print(config.printjson({options.jsonCode}))")
     elif options.code:
-        doc = Spec(inputFilename=options.infile)
-        doc.mdCommandLine = metadata.fromCommandLine(extras)
-        doc.preprocess()
-        exec(f"print({options.code})")
+        with Spec(inputFilename=options.infile) as doc:
+            doc.mdCommandLine = metadata.fromCommandLine(extras)
+            doc.preprocess()
+            exec(f"print({options.code})")
     elif options.refreshData:
+        from . import update
+
         m.state.printOn = "everything"
         update.updateReadonlyDataFiles()
         m.warn("Don't forget to bump the version number!")
     elif options.printMetadata:
-        doc = Spec(inputFilename=options.infile)
-        doc.mdCommandLine = metadata.fromCommandLine(extras)
-        doc.preprocess()
-        md = {
-            "defaults.include": doc.mdDefaults.allData if doc.mdDefaults else [],
-            "computed-metadata.include": doc.mdOverridingDefaults.allData if doc.mdOverridingDefaults else [],
-            "document": doc.mdDocument.allData if doc.mdDocument else [],
-            "command-line": doc.mdCommandLine.allData,
-        }
-        print(json.dumps(md, indent=2, default=printjson.getjson))  # noqa: T201
+        import json
+
+        from . import printjson
+
+        with Spec(inputFilename=options.infile) as doc:
+            doc.mdCommandLine = metadata.fromCommandLine(extras)
+            doc.preprocess()
+            md = {
+                "defaults.include": doc.mdDefaults.allData if doc.mdDefaults else [],
+                "computed-metadata.include": doc.mdOverridingDefaults.allData if doc.mdOverridingDefaults else [],
+                "document": doc.mdDocument.allData if doc.mdDocument else [],
+                "command-line": doc.mdCommandLine.allData,
+            }
+            print(json.dumps(md, indent=2, default=printjson.getjson))  # noqa: T201
 
 
 def handleRefs(options: argparse.Namespace, extras: list[str]) -> None:
-    from . import datablocks, metadata
+    import json
+
+    from . import datablocks, metadata, printjson
     from .refs import ReferenceManager
     from .Spec import Spec
 
     m.state.dieOn = "nothing"
     m.state.printOn = "nothing"
-    doc = Spec(inputFilename=options.infile)
-    if doc.valid:
-        doc.mdCommandLine = metadata.fromCommandLine(extras)
-        doc.preprocess()
-        rm = doc.refs
-    else:
-        rm = ReferenceManager()
-        rm.initializeRefs(datablocks=datablocks)
-    if options.text:
-        options.text = options.text
-    refs = rm.queryAllRefs(
-        text=options.text,
-        linkFor=options.linkFor,
-        linkType=options.linkType,
-        status=options.status,
-        spec=options.spec,
-        latestOnly=options.latestOnly,
-        exact=options.exact,
-    )
-    if m.state.printMode == "json":
-        dumped = json.dumps(refs, indent=2, default=printjson.getjson)
-        dumped = dumped[1:]  # Remove the opening [ since that's printed by printOpener()
-        m.p(dumped)  # Go straight to m.p() so no formatting happens.
-        sys.exit(0)  # Exit early so printCloser() doesn't run
-    else:
-        m.state.printOn = "everything"
-        m.say(printjson.printjson(refs))
+    with Spec(inputFilename=options.infile) as doc:
+        if doc.valid:
+            doc.mdCommandLine = metadata.fromCommandLine(extras)
+            doc.preprocess()
+            rm = doc.refs
+        else:
+            rm = ReferenceManager()
+            rm.initializeRefs(datablocks=datablocks)
+        if options.text:
+            options.text = options.text
+        refs = rm.queryAllRefs(
+            text=options.text,
+            linkFor=options.linkFor,
+            linkType=options.linkType,
+            status=options.status,
+            spec=options.spec,
+            latestOnly=options.latestOnly,
+            exact=options.exact,
+        )
+        if m.state.printMode == "json":
+            dumped = json.dumps(refs, indent=2, default=printjson.getjson)
+            dumped = dumped[1:]  # Remove the opening [ since that's printed by printOpener()
+            m.p(dumped)  # Go straight to m.p() so no formatting happens.
+            sys.exit(0)  # Exit early so printCloser() doesn't run
+        else:
+            m.state.printOn = "everything"
+            m.say(printjson.printjson(refs))
 
 
 def handleIssuesList(options: argparse.Namespace) -> None:
@@ -871,20 +899,27 @@ def handleOutline(options: argparse.Namespace) -> None:
     from . import outline
     from .Spec import Spec
 
-    doc = Spec(inputFilename=options.infile)
-    if not doc.valid:
-        return
-    with m.messagesSilent() as _:
-        doc.preprocess()
-    m.say(outline.printOutline(doc))
+    with Spec(inputFilename=options.infile) as doc:
+        if not doc.valid:
+            return
+        with m.messagesSilent() as _:
+            doc.preprocess()
+        m.say(outline.printOutline(doc))
 
 
 def handleTest(options: argparse.Namespace, extras: list[str]) -> None:
     from . import metadata, test
 
+    groups = test.TestGroup.NONE
+    for name in options.groupNames:
+        groups |= test.TestGroup[name]
+    options.groups = groups
+    filters = test.TestFilter.fromOptions(options)
+    if options.rebase and not (filters.groups & test.TestGroup.SPECS):
+        m.die("--rebase cannot be used with only --unit.")
+        sys.exit(1)
     md = metadata.fromCommandLine(extras)
     m.state.dieOn = "nothing"
-    filters = test.TestFilter.fromOptions(options)
     if options.rebase:
         test.rebase(filters, md=md, profile=options.profile)
     else:
@@ -899,6 +934,8 @@ def handleProfile(options: argparse.Namespace, extras: list[str]) -> None:
 
 
 def handleTemplate(options: argparse.Namespace) -> None:
+    from . import template
+
     if not options.outfile:
         ret = template.getTemplate(options.variant)
         if ret:
@@ -911,6 +948,8 @@ def handleTemplate(options: argparse.Namespace) -> None:
 
 
 def handleWpt(options: argparse.Namespace) -> None:
+    from . import template
+
     if options.template:
         if not options.outfile:
             ret = template.getTemplate("wpt")

@@ -16,18 +16,19 @@ if t.TYPE_CHECKING:
     SpecDataT: t.TypeAlias = dict[str, str]
 
 
-class RefCacheKeyT(t.NamedTuple):
-    linkType: str
-    text: str
-    spec: str | None
-    status: str | None
-    statusHint: str
-    linkFor: str | tuple[str, ...] | None
-    explicitFor: bool
-    linkForHint: str | None
+RefCacheKeyT: t.TypeAlias = tuple[
+    str,
+    str,
+    str | None,
+    str | None,
+    str,
+    str | tuple[str, ...] | None,
+    bool,
+    str | None,
+]
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class CachedRef:
     ref: Ref | None
     error: str | None = None
@@ -123,6 +124,10 @@ class ReferenceManager:
         self.specLevel: str | None = None
         self.spec: str | None = None
 
+    def close(self) -> None:
+        """Close any open mmap-backed anchor stores."""
+        self.foreignRefs.close()
+
     def initializeRefs(self, datablocks: t.ModuleType, doc: t.SpecT | None = None) -> None:
         """
         Load up the xref data
@@ -135,20 +140,16 @@ class ReferenceManager:
         initSpecs()
 
         def initMethods() -> None:
+            if self.foreignRefs.initIndexedMethods():
+                return
             for arglessSig, argfulls in json.loads(self.dataFile.fetch("methods.json", str=True)).items():
-                variants = source.MethodVariants(arglessSig, {})
-                self.foreignRefs.methods[arglessSig] = variants
-                for argfullSig, data in argfulls.items():
-                    variants.variants[argfullSig] = source.MethodVariant(
-                        argfullSig,
-                        data["args"],
-                        data["for"],
-                        data["shortname"],
-                    )
+                self.foreignRefs.methods[arglessSig] = source.decodeMethodVariants(arglessSig, argfulls)
 
         initMethods()
 
         def initFors() -> None:
+            if self.foreignRefs.initIndexedFors():
+                return
             self.foreignRefs.fors.update(json.loads(self.dataFile.fetch("fors.json", str=True)))
 
         initFors()
@@ -288,9 +289,9 @@ class ReferenceManager:
                     ref.export = False
         self.cachedRefs.clear()
 
-    def addLocalDfns(self, doc: t.SpecT, dfns: t.Iterable[t.ElementT]) -> None:
+    def addLocalDfns(self, dfns: t.Iterable[t.ElementT]) -> None:
         for el in dfns:
-            if h.hasClass(doc, el, "no-ref"):
+            if el.hasClass("no-ref"):
                 continue
             elId = el.get("id")
             assert elId is not None
@@ -304,13 +305,13 @@ class ReferenceManager:
                 linkTexts = e.allTexts
             for linkText in linkTexts:
                 linkText = h.unfixTypography(linkText)
-                linkType = h.treeAttr(el, "data-dfn-type")
+                linkType = el.treeAttr("data-dfn-type")
                 if linkType not in config.dfnTypes:
                     m.die(f"Unknown local dfn type '{linkType}':\n  {h.outerHTML(el)}", el=el)
                     continue
                 if linkType in config.lowercaseTypes:
                     linkText = linkText.lower()
-                dfnForAttr = h.treeAttr(el, "data-dfn-for")
+                dfnForAttr = el.treeAttr("data-dfn-for")
                 if dfnForAttr is None:
                     dfnFor: set[str] = set()
                     existingRefs, _, _ = self.localRefs.queryRefs(
@@ -372,6 +373,164 @@ class ReferenceManager:
                     self.localRefs.addMethodVariants(linkText, dfnForList, ref.shortname)
         self.cachedRefs.clear()
 
+    def addIdlLocalDfns(
+        self,
+        idlDfns: t.Iterable[tuple[t.ElementT, str, list[str], list[str]]],
+    ) -> None:
+        """
+        Fast-path local dfn registration for auto-generated IDL `<dfn>` elements whose
+        type, linking texts, and `for` lists are already known from the WebIDL AST.
+        """
+        localRefs = self.localRefs
+        refsDict = localRefs.refs
+        forsDict = localRefs.fors
+        spec = self.spec
+        shortname = self.shortname
+        level = self.specLevel
+        for el, linkType, linkingTexts, rawFors in idlDfns:
+            elId = el.attrs.get("id") if el.attrs is not None else None
+            if elId is None:
+                continue
+            dfnForList = sorted(set(rawFors)) if len(rawFors) > 1 else rawFors
+            url = "#" + elId
+            isLowercase = linkType in config.lowercaseTypes
+            for linkText in linkingTexts:
+                if not linkText.isascii():
+                    linkText = h.unfixTypography(linkText)
+                if isLowercase:
+                    linkText = linkText.lower()
+                existing = refsDict.get(linkText)
+                if existing:
+                    if not dfnForList:
+                        dupFound = False
+                        for r in existing:
+                            if r.type == linkType and not r.for_ and r.el is not el:
+                                dupFound = True
+                                break
+                        if dupFound:
+                            m.die(
+                                f"Multiple local '{linkType}' <dfn>s have the same linking text '{linkText}'.",
+                                el=el,
+                            )
+                            continue
+                    else:
+                        encounteredError = False
+                        for singleFor in dfnForList:
+                            for r in existing:
+                                if r.type == linkType and r.el is not el and singleFor in r.for_:
+                                    encounteredError = True
+                                    m.die(
+                                        f"Multiple local '{linkType}' <dfn>s for '{singleFor}' have the same linking text '{linkText}'.",
+                                        el=el,
+                                    )
+                                    break
+                            if encounteredError:
+                                break
+                        if encounteredError:
+                            continue
+                refKey, displayKey = config.adjustKey(linkText, linkType) if isLowercase else (linkText, linkText)
+                ref = Ref(
+                    text=refKey,
+                    displayText=displayKey,
+                    type=linkType,
+                    status="local",
+                    spec=spec,
+                    shortname=shortname,
+                    level=level,
+                    url=url,
+                    export=True,
+                    normative=True,
+                    for_=dfnForList,
+                    el=el,
+                )
+                refsDict[linkText].append(ref)
+                for for_ in dfnForList:
+                    forsDict[for_].append(linkText)
+                parenIdx = linkText.find("(")
+                if parenIdx > 0 and parenIdx + 1 < len(linkText) and linkText[parenIdx + 1] != ")":
+                    localRefs.addMethodVariants(linkText, dfnForList, shortname)
+        self.cachedRefs.clear()
+
+    def addLocalDfnTexts(self, dfn: t.ElementT, extraLinkTexts: t.Iterable[str]) -> None:
+        """
+        Register only newly added linking texts (e.g. optional-argument method aliases)
+        for an already-classified manual local `<dfn>`, avoiding duplicate `Ref` entries.
+        """
+        if dfn.hasClass("no-ref"):
+            return
+        elId = dfn.get("id")
+        if elId is None:
+            return
+        linkType = dfn.treeAttr("data-dfn-type")
+        if linkType not in config.dfnTypes:
+            m.die(f"Unknown local dfn type '{linkType}':\n  {h.outerHTML(dfn)}", el=dfn)
+            return
+        dfnForAttr = dfn.treeAttr("data-dfn-for")
+        dfnFor: set[str] = set(config.splitForValues(dfnForAttr)) if dfnForAttr is not None else set()
+        for term in dfnFor.copy():
+            match = re.match(r"@[a-zA-Z0-9-_]+/(.*)", term)
+            if match:
+                dfnFor.add(match.group(1).strip())
+        dfnForList = sorted(dfnFor)
+        localRefs = self.localRefs
+        refsDict = localRefs.refs
+        forsDict = localRefs.fors
+        url = "#" + elId
+        isLowercase = linkType in config.lowercaseTypes
+        for linkText in extraLinkTexts:
+            if not linkText.isascii():
+                linkText = h.unfixTypography(linkText)
+            if isLowercase:
+                linkText = linkText.lower()
+            existing = refsDict.get(linkText)
+            if existing:
+                if not dfnForList:
+                    if any(r.type == linkType and not r.for_ and r.el is not dfn for r in existing):
+                        m.die(
+                            f"Multiple local '{linkType}' <dfn>s have the same linking text '{linkText}'.",
+                            el=dfn,
+                        )
+                        continue
+                    if any(r.type == linkType and not r.for_ and r.el is dfn for r in existing):
+                        continue
+                else:
+                    encounteredError = False
+                    alreadyRegistered = True
+                    for singleFor in dfnForList:
+                        if any(r.type == linkType and singleFor in r.for_ and r.el is not dfn for r in existing):
+                            encounteredError = True
+                            m.die(
+                                f"Multiple local '{linkType}' <dfn>s for '{singleFor}' have the same linking text '{linkText}'.",
+                                el=dfn,
+                            )
+                            break
+                        if not any(r.type == linkType and singleFor in r.for_ and r.el is dfn for r in existing):
+                            alreadyRegistered = False
+                    if encounteredError or alreadyRegistered:
+                        continue
+            refKey, displayKey = config.adjustKey(linkText, linkType)
+            ref = Ref(
+                text=refKey,
+                displayText=displayKey,
+                type=linkType,
+                status="local",
+                spec=self.spec,
+                shortname=self.shortname,
+                level=self.specLevel,
+                url=url,
+                export=True,
+                normative=True,
+                for_=dfnForList,
+                el=dfn,
+            )
+            refsDict[linkText].append(ref)
+            for for_ in dfnForList:
+                forsDict[for_].append(linkText)
+            parenIdx = linkText.find("(")
+            if parenIdx > 0 and parenIdx + 1 < len(linkText) and linkText[parenIdx + 1] != ")":
+                localRefs.addMethodVariants(linkText, dfnForList, self.shortname)
+        self.cachedRefs.clear()
+
     def filterObsoletes(self, refs: list[Ref]) -> list[Ref]:
         return utils.filterObsoletes(
             refs,
@@ -408,14 +567,15 @@ class ReferenceManager:
         # Otherwise, it pops out debug messages for the user,
         # and might return an error message as a str.
 
-        text = h.unfixTypography(text)
+        if not text.isascii():
+            text = h.unfixTypography(text)
         if linkType in config.lowercaseTypes:
             text = text.lower()
         if spec is not None:
             spec = spec.lower()
         if statusHint is None:
             statusHint = self.defaultStatus
-        if status not in config.linkStatuses and status is not None:
+        if status is not None and status not in config.linkStatuses:
             if error:
                 m.die(
                     f"Unknown spec status '{status}'. Status must be {config.englishFromList(config.linkStatuses)}.",
@@ -423,18 +583,19 @@ class ReferenceManager:
                 )
             return None
 
-        key = RefCacheKeyT(
-            linkType=linkType,
-            text=text,
-            spec=spec,
-            status=status,
-            statusHint=statusHint,
-            linkFor=tuple(linkFor) if isinstance(linkFor, list) else linkFor,
-            explicitFor=explicitFor,
-            linkForHint=linkForHint,
+        key: RefCacheKeyT = (
+            linkType,
+            text,
+            spec,
+            status,
+            statusHint,
+            tuple(linkFor) if isinstance(linkFor, list) else linkFor,
+            explicitFor,
+            linkForHint,
         )
-        if key not in self.cachedRefs:
-            self.cachedRefs[key] = self._getRef(
+        cached = self.cachedRefs.get(key)
+        if cached is None:
+            cached = self._getRef(
                 linkType=linkType,
                 text=text,
                 spec=spec,
@@ -444,7 +605,7 @@ class ReferenceManager:
                 explicitFor=explicitFor,
                 linkForHint=linkForHint,
             )
-        cached = self.cachedRefs[key]
+            self.cachedRefs[key] = cached
         if error and cached.error:
             m.linkerror(cached.error, el=el)
         if cached.ref:
@@ -596,7 +757,7 @@ class ReferenceManager:
                 else:
                     methodName = lf
                     interfaceName = None
-                methodSignatures = self.foreignRefs.methods.get(methodName, None)
+                methodSignatures = self.foreignRefs.fetchMethod(methodName)
                 if methodSignatures is None:
                     # Nope, foo() is just wrong entirely.
                     # Jump out and fail in a normal way
@@ -796,20 +957,23 @@ class ReferenceManager:
                 )
                 if newBib is None:
                     if not quiet:
+                        oldName = bib.originalLinkText or bib.linkText
                         m.die(
-                            f"[{bib.linkText}] claims to be obsoleted by [{bib.obsoletedBy}], which doesn't exist. Either change the reference, of use [{bib.linkText} obsolete] to ignore the obsoletion chain.",
+                            f"[{oldName}] claims to be obsoleted by [{bib.obsoletedBy}], which doesn't exist. Either change the reference, of use [{oldName} obsolete] to ignore the obsoletion chain.",
                             el=el,
                         )
                     return None
                 if not quiet:
+                    oldName = bib.originalLinkText or bib.linkText
+                    newName = newBib.originalLinkText or newBib.linkText
                     m.linkerror(
-                        f"Obsolete biblio ref: [{bib.linkText}] is replaced by [{newBib.linkText}]. Either update the reference, or use [{bib.linkText} obsolete] if this is an intentionally-obsolete reference.",
+                        f"Obsolete biblio ref: [{oldName}] is replaced by [{newName}]. Either update the reference, or use [{oldName} obsolete] if this is an intentionally-obsolete reference.",
                         el=el,
                     )
                 bib = newBib
 
         # If a canonical name has been established, use it.
-        if bib.linkText in self.preferredBiblioNames:
+        if not bib.originalLinkText and bib.linkText in self.preferredBiblioNames:
             bib.originalLinkText, bib.linkText = (
                 bib.linkText,
                 self.preferredBiblioNames[bib.linkText],

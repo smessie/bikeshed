@@ -100,15 +100,22 @@ def reSubObject[SubT](
     return pieces
 
 
+_SIMPLIFY_DIRTY_RE = re.compile(r"[^a-z0-9_-]")
+_SIMPLIFY_SEP_RE = re.compile(r"[\s/(,]+")
+
+
 def simplifyText(text: str) -> str:
     # Remove anything that's not a name character.
     text = text.strip().lower()
+    if _SIMPLIFY_DIRTY_RE.search(text) is None:
+        return text.rstrip("-")
     # I convert ( to - so foo(bar) becomes foo-bar,
     # but then I have to remove () because there's nothing to separate,
     # otherwise I get a double-dash in some cases.
-    text = re.sub(r"\(\)", "", text)
-    text = re.sub(r"[\s/(,]+", "-", text)
-    text = re.sub(r"[^a-z0-9_-]", "", text)
+    if "()" in text:
+        text = text.replace("()", "")
+    text = _SIMPLIFY_SEP_RE.sub("-", text)
+    text = _SIMPLIFY_DIRTY_RE.sub("", text)
     text = text.rstrip("-")
     return text
 
@@ -133,6 +140,20 @@ def splitForValues(forValues: str | None) -> list[str] | None:
     """
     if forValues is None:
         return None
+    if (
+        forValues
+        and "," not in forValues
+        and "  " not in forValues
+        and "\n" not in forValues
+        and "\t" not in forValues
+        and not forValues[0].isspace()
+        and not forValues[-1].isspace()
+        and forValues.isascii()
+        and "\r" not in forValues
+        and "\x0b" not in forValues
+        and "\x0c" not in forValues
+    ):
+        return [forValues]
     forValues = _WS_RE.sub(" ", forValues).strip()
     if not forValues:
         return []

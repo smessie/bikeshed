@@ -20,7 +20,7 @@ import re
 import sys
 import time
 
-from . import InputSource, constants, metadata, synthetic, t, test
+from . import InputSource, constants, metadata, synthetic, t
 from . import messages as m
 from .Spec import PhaseRecord, PhaseTimer, Spec, defaultOutputFilename
 
@@ -1301,7 +1301,7 @@ def profileSpec(
     startWall = time.perf_counter()
 
     pr.enable()
-    doc = Spec(
+    with Spec(
         inputFilename=infile if inputSource is None else None,
         inputSource=inputSource,
         debug=getattr(options, "debug", False),
@@ -1309,36 +1309,35 @@ def profileSpec(
         token=getattr(options, "ghToken", None),
         lineNumbers=getattr(options, "lineNumbers", False),
         timer=timer,
-    )
-    if not doc.valid:
+    ) as doc:
+        if not doc.valid:
+            pr.disable()
+            m.die("Spec is in an invalid state; exitting.")
+            sys.exit(1)
+
+        doc.mdCommandLine = metadata.fromCommandLine(extras)
+        errorLevel = getattr(options, "errorLevel", None) or "nothing"
+        doc.mdCommandLine.addData("Die On", errorLevel)
+        if getattr(options, "errorTiming", None):
+            doc.mdCommandLine.addData("Die When", options.errorTiming)
+        if getattr(options, "byos", False):
+            doc.mdCommandLine.addData("Group", "byos")
+
+        doc.preprocess()
+
+        # Finish & serialize
+        outfile = getattr(options, "outfile", None)
+        shouldSaveOutput = saveOutput or getattr(options, "saveOutput", False) or bool(outfile)
+
+        if shouldSaveOutput:
+            doc.finish(outputFilename=outfile or defaultOutfile)
+        else:
+            # Dry run finish: serialize without writing file
+            doc.serialize()
+
         pr.disable()
-        m.die("Spec is in an invalid state; exitting.")
-        sys.exit(1)
-
-    doc.mdCommandLine = metadata.fromCommandLine(extras)
-    errorLevel = getattr(options, "errorLevel", None) or "nothing"
-    doc.mdCommandLine.addData("Die On", errorLevel)
-    if getattr(options, "errorTiming", None):
-        doc.mdCommandLine.addData("Die When", options.errorTiming)
-    if getattr(options, "byos", False):
-        doc.mdCommandLine.addData("Group", "byos")
-
-    doc.preprocess()
-
-    # Finish & serialize
-    outfile = getattr(options, "outfile", None)
-    shouldSaveOutput = saveOutput or getattr(options, "saveOutput", False) or bool(outfile)
-
-    if shouldSaveOutput:
-        doc.finish(outputFilename=outfile or defaultOutfile)
-    else:
-        # Dry run finish: serialize without writing file
-        doc.serialize()
-
-    pr.disable()
-    elapsedWall = time.perf_counter() - startWall
-
-    resolvedTarget = targetName or infile or (doc.inputSource.sourceName if doc.inputSource else "index.bs")
+        elapsedWall = time.perf_counter() - startWall
+        resolvedTarget = targetName or infile or (doc.inputSource.sourceName if doc.inputSource else "index.bs")
 
     analysis = analyzeProfile(
         pr=pr,
@@ -1414,6 +1413,8 @@ def profileSynthetic(
 
 def profileTest(options: argparse.Namespace) -> ProfileAnalysis:
     """Profile running Bikeshed's test suite with the configured test filters."""
+    from . import test  # noqa: PLC0415
+
     filters = test.TestFilter.fromOptions(options)
     timer = PhaseTimer(enabled=True)
 
@@ -1472,9 +1473,7 @@ def handleProfileCli(options: argparse.Namespace, extras: list[str], cliMain: t.
     syntheticSize = getattr(options, "syntheticSize", None)
     saveSynthetic = getattr(options, "saveSynthetic", None)
     isTestMode = bool(
-        getattr(options, "profileTest", False)
-        or getattr(options, "testFiles", None)
-        or getattr(options, "testFolders", None),
+        getattr(options, "profileTest", False) or getattr(options, "testFilters", None),
     )
     isCommandMode = bool(getattr(options, "command", None))
 
@@ -1484,7 +1483,7 @@ def handleProfileCli(options: argparse.Namespace, extras: list[str], cliMain: t.
 
     if syntheticSize is not None:
         if isCommandMode or isTestMode:
-            m.die("--synthetic cannot be combined with --test, --file, --folder, or --command.")
+            m.die("--synthetic cannot be combined with --test, --filter, --file, --folder, or --command.")
             sys.exit(1)
         if getattr(options, "infile", None):
             m.die("Cannot specify an input file together with --synthetic.")
@@ -1493,11 +1492,12 @@ def handleProfileCli(options: argparse.Namespace, extras: list[str], cliMain: t.
     elif isCommandMode:
         analysis = profileCommand(options.command, options, cliMain)
     elif isTestMode:
+        from . import test  # noqa: PLC0415
+
         # Profiling tests
         # Adapt test options
-        options.manualOnly = None
-        options.folders = getattr(options, "testFolders", None)
-        options.files = getattr(options, "testFiles", None)
+        options.groups = test.TestGroup.NONE
+        options.filters = getattr(options, "testFilters", None)
         options.rebase = False
         analysis = profileTest(options)
     else:

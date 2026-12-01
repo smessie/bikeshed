@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import get_args
 
 import cddlparser
-from lxml import etree
 
 from . import config, dfns, h, t
 from . import messages as m
@@ -23,7 +22,7 @@ _VALUE_WRAPPERS: dict[str, tuple[str, str]] = {
 
 class CDDLBuilder:
     """
-    Walks a cddlparser AST and populates an lxml container directly,
+    Walks a cddlparser AST and populates a DOM container directly,
     wrapping CDDL definitions and references in <cddl> and <a> elements.
     """
 
@@ -43,21 +42,19 @@ class CDDLBuilder:
         self.currentParameters = set()
         self.defined = set()
         self.definedNonParams = {}
+        self.cddlElements: list[t.ElementT] = []
         self._container: t.ElementT | None = None
         self._textBuf: list[str] = []
-        self._lastChild: t.ElementT | None = None
 
     def buildInto(self, container: t.ElementT, ast: cddlparser.ast.CDDLTree) -> None:
-        h.clearContents(container)
+        container.clearContents()
         self._container = container
         self._textBuf.clear()
-        self._lastChild = None
         self.currentRule = None
         self.currentParameters.clear()
         self._visit(ast, parent=None, forName=None)
         self._flushText()
         self._container = None
-        self._lastChild = None
 
     def _flushText(self) -> None:
         if not self._textBuf:
@@ -65,10 +62,7 @@ class CDDLBuilder:
         assert self._container is not None
         chunk = "".join(self._textBuf)
         self._textBuf.clear()
-        if self._lastChild is None:
-            self._container.text = chunk
-        else:
-            self._lastChild.tail = chunk
+        self._container.appendText(chunk)
 
     def _emitText(self, text: str) -> None:
         if text:
@@ -80,12 +74,14 @@ class CDDLBuilder:
             if serialized:
                 self._textBuf.append(serialized)
 
-    def _emitElement(self, tag: str, attrs: dict[str, str], text: str) -> None:
+    def _emitElement(self, tag: str, attrs: dict[str, str], text: str) -> t.ElementT:
         self._flushText()
         assert self._container is not None
-        child = etree.SubElement(self._container, tag, attrs)
-        child.text = text
-        self._lastChild = child
+        child = h.Element(tag, attrs)
+        if text:
+            child.appendText(text)
+        self._container.appendElement(child)
+        return child
 
     def _recordDefinition(self, type: str, name: str, dfnFor: str | None = None) -> bool:
         exactKey = (type, name, dfnFor)
@@ -113,7 +109,7 @@ class CDDLBuilder:
             attrs = {"bs-cddl-type": cddlType, "bs-lt": lt}
         else:
             attrs = {"bs-cddl-type": cddlType, "bs-cddl-for": dfnFor, "bs-lt": lt}
-        self._emitElement("cddl", attrs, name)
+        self.cddlElements.append(self._emitElement("cddl", attrs, name))
 
     def _emitValue(
         self,
@@ -336,14 +332,11 @@ class CDDLBuilder:
 
 
 def findCDDLBlocks(doc: t.SpecT) -> list[t.ElementT]:
-    return [
-        el
-        for el in h.treeElements(doc.document, "pre", "xmp")
-        if el.get("bs-no-cddl") is None and h.hasClass(doc, el, "cddl")
-    ]
+    return [el for el in h.findByClass(doc, "cddl") if el.tag in ("pre", "xmp") and el.get("bs-no-cddl") is None]
 
 
 def markupCDDL(doc: t.SpecT) -> None:
+    doc.pendingCddlEls.clear()
     cddlEls = findCDDLBlocks(doc)
     if not cddlEls:
         return
@@ -351,7 +344,7 @@ def markupCDDL(doc: t.SpecT) -> None:
     builder = CDDLBuilder()
     for el in cddlEls:
         if h.isNormative(doc, el):
-            text = h.textContent(el)
+            text = el.textContent()
             try:
                 ast = cddlparser.parse(text)
                 builder.buildInto(el, ast)
@@ -359,17 +352,22 @@ def markupCDDL(doc: t.SpecT) -> None:
                 m.die(
                     f"{err}\nInvalid CDDL block (first 100 characters):\n{text[0:100]}{'...' if len(text) > 100 else ''}",
                 )
-        h.addClass(doc, el, "highlight")
+        el.addClass("highlight")
+    doc.pendingCddlEls = builder.cddlElements
     doc.extraJC.addCDDLHighlighting()
 
 
-def markupCDDLBlock(pre: t.ElementT, doc: t.SpecT) -> set[t.ElementT]:
+def resolveCDDLElements(
+    cddlEls: t.Iterable[t.ElementT],
+    doc: t.SpecT,
+) -> tuple[list[t.ElementT], set[t.ElementT]]:
     """
-    Convert <cddl> blocks into "dfn" or links.
+    Convert <cddl> elements into "dfn" or links.
     """
+    newDfns: list[t.ElementT] = []
     localDfns: set[t.ElementT] = set()
 
-    for el in list(h.treeElements(pre, "cddl")):
+    for el in cddlEls:
         # Prefix CDDL types with "cddl-" to avoid confusion with other
         # types (notably CSS ones such as "value")
         cddlType = "cddl-" + (el.get("bs-cddl-type") or "")
@@ -403,9 +401,10 @@ def markupCDDLBlock(pre: t.ElementT, doc: t.SpecT) -> set[t.ElementT]:
             el.set("data-dfn-type", cddlType)
             if elLt is not None:
                 el.set("data-lt", elLt)
-                h.removeAttr(el, "bs-lt")
+                el.removeAttr("bs-lt")
             if cddlFor:
                 el.set("data-dfn-for", cddlFor)
+            newDfns.append(el)
         else:
             # Copy over the auto-generated linking text to the manual dfn.
             dfn = ref.el
@@ -424,8 +423,8 @@ def markupCDDLBlock(pre: t.ElementT, doc: t.SpecT) -> set[t.ElementT]:
                 el.set("bs-link-for", cddlFor)
             if el.get("id"):
                 # ID was defensively added by the Marker.
-                del el.attrib["id"]
-    return localDfns
+                el.removeAttr("id")
+    return newDfns, localDfns
 
 
 def combineCDDLLinkingTexts(t1: str | None, t2: str | None) -> str:
@@ -440,30 +439,17 @@ def combineCDDLLinkingTexts(t1: str | None, t2: str | None) -> str:
 
 
 def processCDDL(doc: t.SpecT) -> None:
-    cddlBlocks = findCDDLBlocks(doc)
-    if not cddlBlocks:
+    if not doc.pendingCddlEls:
         return
 
-    localDfns: set[t.ElementT] = set()
-    for pre in cddlBlocks:
-        if h.isNormative(doc, pre):
-            localDfns.update(markupCDDLBlock(pre, doc))
-
-    cddlDfns: list[t.ElementT] = []
-    seenDfns: set[t.ElementT] = set()
-    for pre in cddlBlocks:
-        for dfn in h.treeElements(pre, "dfn"):
-            if dfn not in seenDfns:
-                seenDfns.add(dfn)
-                cddlDfns.append(dfn)
-    for dfn in localDfns:
-        if dfn not in seenDfns:
-            seenDfns.add(dfn)
-            cddlDfns.append(dfn)
+    cddlDfns, localDfns = resolveCDDLElements(doc.pendingCddlEls, doc)
+    doc.pendingCddlEls.clear()
+    if localDfns:
+        cddlDfns.extend(localDfns)
     if not cddlDfns:
         return
 
     cddlDfns = h.sortElements(cddlDfns)
     dfns.classifyDfns(doc, cddlDfns)
     h.fixupIDs(doc, cddlDfns)
-    doc.refs.addLocalDfns(doc, (dfn for dfn in cddlDfns if dfn.get("id") is not None))
+    doc.refs.addLocalDfns(dfn for dfn in cddlDfns if dfn.get("id") is not None)

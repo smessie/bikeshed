@@ -1,300 +1,640 @@
+# pylint: disable=protected-access
 from __future__ import annotations
 
-import re
+from bisect import bisect_left
 
-import lxml.sax
-
-from ... import messages as m
 from ... import t
 from .. import elements
+from ..tree import DocumentIndex, Element
 from .nodes import (
     Comment,
     Doctype,
     EndTag,
     ParserNode,
-    ParserNodeT,
     RawElement,
     RawText,
     SafeElement,
     SafeText,
     SelfClosedTag,
     StartTag,
-    sortAttrs,
+    buildElementFromRawAttrs,
+    unescapeHtml,
 )
 
-# This module turns a stream of already-parsed ParserNodes into an LXML tree
-# via the SAX API, handling auto-closing tags and head/body placement.
+# This module turns a stream of already-parsed ParserNodes directly into a bespoke
+# Python Element tree (and optional live DocumentIndex), handling HTML auto-closing
+# and head/body placement without going through SAX or LXML.
+
+_ROOT_TAGS: frozenset[str] = frozenset(("html", "head", "body"))
+_AUTO_CLOSE_START_TRIGGERS: frozenset[str] = (
+    elements.AUTO_CLOSE_P_START_ELEMENTS | elements.AUTO_CLOSE_START_RULES.keys()
+)
+_SPECIAL_START_TAGS: frozenset[str] = (
+    _ROOT_TAGS | elements.VOID_ELEMENTS | frozenset(("tr",)) | elements.AUTO_CLOSE_START_RULES.keys()
+)
+_EMPTY_INT_LIST: list[int] = []
+_EMPTY_BY_TAG: dict[str, dict[Element, None]] = {}
 
 
-def buildDocument(nodes: t.Iterable[ParserNode]) -> tuple[t.ElementT, t.ElementT, t.ElementT]:
-    """Build a full LXML document from `nodes` and return `(html, head, body)`."""
-    builder = TreeBuilder()
+def buildDocument(nodes: t.Iterable[ParserNode]) -> tuple[Element, Element, Element]:
+    """Build a full indexed Element document from `nodes` and return `(html, head, body)`."""
+    builder = TreeBuilder(indexed=True)
     consumeNodes(nodes, builder)
     return builder.finish()
 
 
-def buildFragment(nodes: t.Iterable[ParserNode]) -> t.ElementT:
-    """Build an LXML container element (`<bs-fragment-container>`) holding parsed `nodes` in body context."""
-    builder = TreeBuilder()
-    # Wrapping in a non-head tag immediately transitions into <body> so fragment nodes stay together.
-    builder.startTag("bs-fragment-container", {})
+def buildFragment(nodes: t.Iterable[ParserNode]) -> Element:
+    """Build a detached container element (`<bs-fragment-container>`) holding parsed `nodes` in body context."""
+    builder = TreeBuilder(indexed=False, fragment=True)
     consumeNodes(nodes, builder)
-    builder.endTag("bs-fragment-container")
-    _, _, body = builder.finish()
-    return body[0]
+    return builder.finishFragment()
 
 
-_NAMED_ESCAPES: dict[str, str] = {
-    "lt": "<",
-    "amp": "&",
-    "apos": "'",
-    "quot": '"',
-}
-_ESCAPE_RE = re.compile(r"&(?:#x([^;]*);|#([^;]*);|(lt|amp|apos|quot);)")
+def _elementFromNode(node: StartTag | SelfClosedTag) -> Element:
+    """
+    Return the `Element` for a parsed tag node, adopting its pre-built `_el` when available
+    (cloning only if already attached) or partitioning legacy `node.attrs`/`node.classes`.
+    """
+    el = node._el
+    if el is not None:
+        if el.parent is not None or el.index is not None or el.children:
+            el = el.clone(deep=False)
+    else:
+        rawAttrs = node.attrs
+        el = buildElementFromRawAttrs(node.tag, rawAttrs) if rawAttrs else Element.newEmpty(node.tag)
+        if node.classes:
+            el.classes = node.classes.copy()
 
+    s = node.s
+    if s is not None and not s.config.rawHtml:
+        if el.lineNumber is None:
+            loc = s.loc(node.start)
+            if loc:
+                el.lineNumber = loc
+        if el.parseContext is None:
+            el.parseContext = s.config.context
 
-def _replaceEscape(match: re.Match[str]) -> str:
-    """Decode a single numeric or basic named HTML entity match."""
-    hexDigits, decDigits, named = match.groups()
-    if hexDigits is not None or decDigits is not None:
-        digits, base = (hexDigits, 16) if hexDigits is not None else (decDigits, 10)
-        try:
-            return chr(int(digits, base))
-        except ValueError:
-            m.die(f"Couldn't parse the HTML escape '{match.group(0)}'.")
-            return match.group(0)
-    return _NAMED_ESCAPES[named]
-
-
-def unescapeHtml(text: str) -> str:
-    """Unescape numeric and basic named (`&lt;`, `&amp;`, `&apos;`, `&quot;`) HTML character references in `text`."""
-    if "&" not in text:
-        return text
-    return _ESCAPE_RE.sub(_replaceEscape, text)
-
-
-def prepareAttrs(node: StartTag | SelfClosedTag) -> dict[str, str]:
-    """Sort, normalize, and unescape a tag node's attributes for LXML SAX."""
-    addLineInfo = node.s is None or not node.s.config.rawHtml
-    attrs: dict[str, str] = {}
-    for k, v in sortAttrs(node, addLineInfo=addLineInfo):
-        # LXML's SAX handler rejects undeclared XML namespace prefixes, so strip any `prefix:`.
-        if ":" in k:
-            _, _, k = k.partition(":")
-        if "&" in v:
-            attrs[k] = unescapeHtml(v)
-        else:
-            attrs[k] = v
-    return attrs
+    return el
 
 
 def consumeNodes(nodes: t.Iterable[ParserNode], builder: TreeBuilder) -> None:
-    """Feed each `ParserNode` into `builder` as SAX-like tree events."""
+    """Feed each `ParserNode` directly into `builder`."""
+    # pylint: disable=unidiomatic-typecheck  # Exact concrete-node checks avoid isinstance() overhead on the hot path.
+    voidEls = elements.VOID_ELEMENTS
+    specialStartTags = _SPECIAL_START_TAGS
+    autoClosePStart = elements.AUTO_CLOSE_P_START_ELEMENTS
+    characters = builder.characters
+    startTag = builder.startTag
+    endTag = builder.endTag
+    selfClosedTag = builder.selfClosedTag
+    elStack = builder._elStack
+    curEl = builder._curEl
+    inHead = builder._inHead
+    pIdx = builder._pIdx
+    index = builder._index
+    byTag: dict[str, dict[Element, None]] = index.byTag if index is not None else _EMPTY_BY_TAG
+
+    # Per-Stream sequential line:col cache for pre-built StartTags.
+    lastS = None
+    lastRawHtml = False
+    lastCtx: str | None = None
+    lastColOffsets: list[int] | None = None
+    lastLineBreaks = _EMPTY_INT_LIST
+    lastNumBreaks = 0
+    lastStartLine = 0
+    lastLen = 0
+    lastCtxSuffix = ""
+    lastLineIdx = -1
+    lastLineStart = 0
+    lastLineEnd = -1
+    lastLinePrefix = ""
+
     for node in nodes:
-        node = t.cast(ParserNodeT, node)
-        if isinstance(node, RawText):
-            if node.text:
-                builder.characters(unescapeHtml(node.text))
-        elif isinstance(node, SafeText):
-            if node.text:
-                builder.characters(node.text)
-        elif isinstance(node, StartTag):
-            attrs = prepareAttrs(node)
-            if node.tag in elements.VOID_ELEMENTS:
-                builder.selfClosedTag(node.tag, attrs)
+        nodeType = type(node)
+        if nodeType is RawText:
+            text: str = node.text  # type: ignore[attr-defined]
+            if text:
+                if "&" in text:
+                    text = unescapeHtml(text)
+                if not inHead:
+                    children = curEl.children
+                    if children and type(children[-1]) is str:
+                        children[-1] += text
+                    else:
+                        children.append(text)
+                else:
+                    builder._curEl = curEl
+                    builder._pIdx = pIdx
+                    characters(text)
+                    curEl = builder._curEl
+                    inHead = builder._inHead
+                    pIdx = builder._pIdx
+        elif nodeType is StartTag:
+            el = node._el  # type: ignore[attr-defined]
+            if el is not None and el.parent is None and el.index is None and not el.children:
+                s = node.s
+                if s is not None:
+                    if s is not lastS:
+                        lastS = s
+                        cfg = s.config
+                        lastRawHtml = cfg.rawHtml
+                        lastCtx = cfg.context
+                        lastColOffsets = s._colOffsets
+                        lastLineBreaks = s._lineBreaks
+                        lastNumBreaks = len(lastLineBreaks)
+                        lastStartLine = s.startLine
+                        lastLen = s.length
+                        lastCtxSuffix = s._locCtxSuffix
+                        lastLineIdx = -1
+                        lastLineStart = 0
+                        lastLineEnd = -1
+                        lastLinePrefix = ""
+                    if not lastRawHtml:
+                        if el.lineNumber is None:
+                            idx = node.start
+                            if lastLineStart <= idx <= lastLineEnd:
+                                pass
+                            elif 0 <= lastLineEnd < idx:
+                                nxt = lastLineIdx + 1
+                                if nxt < lastNumBreaks and idx <= lastLineBreaks[nxt]:
+                                    lastLineIdx = nxt
+                                    lastLineStart = lastLineEnd + 1
+                                    lastLineEnd = lastLineBreaks[nxt]
+                                    lastLinePrefix = f"{nxt + lastStartLine}:"
+                                elif nxt + 1 < lastNumBreaks and idx <= lastLineBreaks[nxt + 1]:
+                                    nxt += 1
+                                    lastLineIdx = nxt
+                                    lastLineStart = lastLineBreaks[nxt - 1] + 1
+                                    lastLineEnd = lastLineBreaks[nxt]
+                                    lastLinePrefix = f"{nxt + lastStartLine}:"
+                                else:
+                                    lo = nxt + 2 if nxt + 1 < lastNumBreaks else lastNumBreaks
+                                    li = bisect_left(lastLineBreaks, idx, lo)
+                                    lastLineIdx = li
+                                    lastLineStart = 0 if li == 0 else lastLineBreaks[li - 1] + 1
+                                    lastLineEnd = lastLineBreaks[li] if li < lastNumBreaks else lastLen
+                                    lastLinePrefix = f"{li + lastStartLine}:"
+                            else:
+                                li = bisect_left(lastLineBreaks, idx)
+                                lastLineIdx = li
+                                lastLineStart = 0 if li == 0 else lastLineBreaks[li - 1] + 1
+                                lastLineEnd = lastLineBreaks[li] if li < lastNumBreaks else lastLen
+                                lastLinePrefix = f"{li + lastStartLine}:"
+                            col = idx - lastLineStart + 1
+                            if lastColOffsets is not None:
+                                col += lastColOffsets[lastLineIdx]
+                            el.lineNumber = (
+                                f"{lastLinePrefix}{col}{lastCtxSuffix}" if lastCtxSuffix else f"{lastLinePrefix}{col}"
+                            )
+                        if el.parseContext is None:
+                            el.parseContext = lastCtx
             else:
-                builder.startTag(node.tag, attrs)
+                el = _elementFromNode(node)  # type: ignore[arg-type]
+            tagName: str = el._tag
+            if not inHead and tagName not in specialStartTags:
+                if pIdx >= 0 and tagName in autoClosePStart:
+                    del elStack[pIdx:]
+                    pIdx = -1
+                    curEl = elStack[-1]
+                curEl.children.append(el)
+                el.parent = curEl
+                last = curEl._lastChildEl
+                if last is None:
+                    curEl._firstChildEl = el
+                    curEl._lastChildEl = el
+                    el._sibOrder = 1.0
+                else:
+                    last._nextEl = el
+                    el._prevEl = last
+                    curEl._lastChildEl = el
+                    el._sibOrder = last._sibOrder + 1.0
+                if index is not None:
+                    el.index = index
+                    byTag[tagName][el] = None
+                    if el.classes or el.attrs or el.rareBs:
+                        index.registerAttrsDuringBuild(el)
+                if tagName == "p":
+                    pIdx = len(elStack)
+                elStack.append(el)
+                curEl = el
+            else:
+                builder._curEl = curEl
+                builder._pIdx = pIdx
+                if tagName in voidEls:
+                    selfClosedTag(el)
+                else:
+                    startTag(el)
+                curEl = builder._curEl
+                inHead = builder._inHead
+                pIdx = builder._pIdx
+        elif nodeType is EndTag:
+            tagName = node.tag  # type: ignore[attr-defined]
+            if len(elStack) > 1 and tagName == curEl._tag:
+                elStack.pop()
+                if tagName == "p":
+                    pIdx = -1
+                curEl = elStack[-1]
+            else:
+                builder._curEl = curEl
+                builder._pIdx = pIdx
+                endTag(tagName)
+                curEl = builder._curEl
+                inHead = builder._inHead
+                pIdx = builder._pIdx
+        elif nodeType is SafeText:
+            text = node.text  # type: ignore[attr-defined]
+            if text:
+                if not inHead:
+                    children = curEl.children
+                    if children and type(children[-1]) is str:
+                        children[-1] += text
+                    else:
+                        children.append(text)
+                else:
+                    builder._curEl = curEl
+                    builder._pIdx = pIdx
+                    characters(text)
+                    curEl = builder._curEl
+                    inHead = builder._inHead
+                    pIdx = builder._pIdx
+        elif nodeType is SelfClosedTag:
+            builder._curEl = curEl
+            builder._pIdx = pIdx
+            selfClosedTag(_elementFromNode(node))  # type: ignore[arg-type]
+            curEl = builder._curEl
+            inHead = builder._inHead
+            pIdx = builder._pIdx
+        elif nodeType is RawElement or nodeType is SafeElement:
+            builder._curEl = curEl
+            builder._pIdx = pIdx
+            el = _elementFromNode(node.startTag)  # type: ignore[attr-defined]
+            startTag(el)
+            data = node.data  # type: ignore[attr-defined]
+            if data:
+                characters(data)
+            endTag(node.tag)  # type: ignore[attr-defined]
+            curEl = builder._curEl
+            inHead = builder._inHead
+            pIdx = builder._pIdx
+        elif nodeType is Comment or nodeType is Doctype:
+            pass
+        elif isinstance(node, RawText):
+            text = node.text
+            if text:
+                builder._curEl = curEl
+                builder._pIdx = pIdx
+                characters(unescapeHtml(text) if "&" in text else text)
+                curEl = builder._curEl
+                inHead = builder._inHead
+                pIdx = builder._pIdx
+        elif isinstance(node, SafeText):
+            text = node.text
+            if text:
+                builder._curEl = curEl
+                builder._pIdx = pIdx
+                characters(text)
+                curEl = builder._curEl
+                inHead = builder._inHead
+                pIdx = builder._pIdx
+        elif isinstance(node, StartTag):
+            builder._curEl = curEl
+            builder._pIdx = pIdx
+            el = _elementFromNode(node)
+            if el._tag in voidEls:
+                selfClosedTag(el)
+            else:
+                startTag(el)
+            curEl = builder._curEl
+            inHead = builder._inHead
+            pIdx = builder._pIdx
         elif isinstance(node, EndTag):
-            builder.endTag(node.tag)
+            builder._curEl = curEl
+            builder._pIdx = pIdx
+            endTag(node.tag)
+            curEl = builder._curEl
+            inHead = builder._inHead
+            pIdx = builder._pIdx
         elif isinstance(node, SelfClosedTag):
-            builder.selfClosedTag(node.tag, prepareAttrs(node))
+            builder._curEl = curEl
+            builder._pIdx = pIdx
+            selfClosedTag(_elementFromNode(node))
+            curEl = builder._curEl
+            inHead = builder._inHead
+            pIdx = builder._pIdx
         elif isinstance(node, (RawElement, SafeElement)):
-            builder.startTag(node.tag, prepareAttrs(node.startTag))
+            builder._curEl = curEl
+            builder._pIdx = pIdx
+            el = _elementFromNode(node.startTag)
+            startTag(el)
             if node.data:
-                builder.characters(node.data)
-            builder.endTag(node.tag)
+                characters(node.data)
+            endTag(node.tag)
+            curEl = builder._curEl
+            inHead = builder._inHead
+            pIdx = builder._pIdx
         elif isinstance(node, (Comment, Doctype)):
             pass
         else:
-            t.assert_never(node)
+            msg = f"Unexpected parser node type: {node!r}"
+            raise TypeError(msg)
+
+    builder._curEl = curEl
+    builder._pIdx = pIdx
 
 
 class TreeBuilder:
-    """Constructs an LXML document from parser events via SAX, handling HTML head/body placement and auto-closing."""
+    """Constructs a Python Element tree directly from parser events, handling HTML head/body placement and auto-closing."""
 
-    # Note that `_tagStack` never holds html/head/body; those are opened eagerly and
-    # have their attributes merged onto the real elements in `finish()`.
-    _handler: t.Any  # Ugh, lxml doesn't give this a type
-    _tagStack: list[str]
+    # `_elStack[0]` is always `_rootContainer` (head, body, or fragment container); open user elements
+    # occupy `_elStack[1:]` and `_curEl` is always `_elStack[-1]`. html/head/body start tags are never
+    # pushed — their attributes are deferred and merged in `finish()`.
+    __slots__ = (
+        "_body",
+        "_bodyAttrs",
+        "_curEl",
+        "_elStack",
+        "_head",
+        "_headAttrs",
+        "_html",
+        "_htmlAttrs",
+        "_inHead",
+        "_index",
+        "_pIdx",
+        "_rootContainer",
+    )
+
+    _html: Element
+    _head: Element
+    _body: Element | None
+    _rootContainer: Element
+    _curEl: Element
+    _index: DocumentIndex | None
+    _elStack: list[Element]
+    _pIdx: int
     _inHead: bool
-    _htmlAttrs: list[dict[str, str]]
-    _headAttrs: list[dict[str, str]]
-    _bodyAttrs: list[dict[str, str]]
+    _htmlAttrs: list[Element]
+    _headAttrs: list[Element]
+    _bodyAttrs: list[Element]
 
-    def __init__(self) -> None:
-        """Initialize the SAX tree handler with an open `<html><head>` skeleton."""
-        self._handler = lxml.sax.ElementTreeContentHandler()
+    def __init__(self, *, indexed: bool = True, fragment: bool = False) -> None:
+        """Initialize the builder with an `<html><head>` skeleton (or a bare fragment container in body context)."""
+        if fragment:
+            container = Element.newEmpty("bs-fragment-container")
+            self._html = container
+            self._head = container
+            self._body = container
+            self._index = None
+            self._rootContainer = container
+            self._curEl = container
+            self._inHead = False
+        else:
+            self._html = Element.newEmpty("html")
+            self._index = DocumentIndex(self._html, building=True) if indexed else None
+            self._head = Element.newEmpty("head")
+            self._html.children.append(self._head)
+            self._head.parent = self._html
+            self._html._linkAppendEl(self._head)
+            if self._index is not None:
+                self._index.registerDuringBuild(self._head)
+            self._body = None
+            self._rootContainer = self._head
+            self._curEl = self._head
+            self._inHead = True
         self._htmlAttrs = []
         self._headAttrs = []
         self._bodyAttrs = []
-        self._inHead = True
-        self._tagStack = []
-        self._handler.startElement("html", {})
-        self._handler.startElement("head", {})
+        self._elStack = [self._rootContainer]
+        self._pIdx = -1
 
-    def finish(self) -> tuple[t.ElementT, t.ElementT, t.ElementT]:
+    def finishFragment(self) -> Element:
+        """Close all open tags and return the detached `<bs-fragment-container>` element."""
+        self.autoCloseAll()
+        return self._rootContainer
+
+    def finish(self) -> tuple[Element, Element, Element]:
         """Close all open tags, apply deferred root attributes, and return `(html, head, body)`."""
         if self._inHead:
             self.startBody()
         self.autoCloseAll()
-        self._handler.endElement("body")
-        self._handler.endElement("html")
-        html = self._handler.etree.getroot()
-        head = html[0]
-        body = html[1]
-        assert head is not None
-        assert body is not None
-        applyAttrs(html, self._htmlAttrs)
-        applyAttrs(head, self._headAttrs)
-        applyAttrs(body, self._bodyAttrs)
-        return html, head, body
+        assert self._body is not None
+        if self._index is not None:
+            # Flip building=False before applying deferred attributes to root/head/body
+            # so any attributes/classes added to them mark buckets dirty if needed.
+            self._index.building = False
+        if self._htmlAttrs:
+            for src in self._htmlAttrs:
+                src.transferAttributes(self._html, mergeClass=True)
+        if self._headAttrs:
+            for src in self._headAttrs:
+                src.transferAttributes(self._head, mergeClass=True)
+        if self._bodyAttrs:
+            for src in self._bodyAttrs:
+                src.transferAttributes(self._body, mergeClass=True)
+        return self._html, self._head, self._body
 
-    def startTag(self, tagName: str, attrs: dict[str, str]) -> None:
-        """Emit an opening tag, handling root-element deferral, head-to-body transitions, and HTML auto-closing."""
-        if tagName == "html":
-            if attrs:
-                self._htmlAttrs.append(attrs)
-            return
-        if tagName == "head":
-            if attrs:
-                self._headAttrs.append(attrs)
+    def startTag(self, el: Element) -> None:
+        """Emit an opening element, handling root-element deferral, head-to-body transitions, and HTML auto-closing."""
+        tagName = el._tag
+        if tagName in _ROOT_TAGS:
+            if tagName == "html":
+                if el.hasAttrs():
+                    self._htmlAttrs.append(el)
+                return
+            if tagName == "head":
+                if el.hasAttrs():
+                    self._headAttrs.append(el)
+                return
+            if self._inHead:
+                self.startBody()
+            if el.hasAttrs():
+                self._bodyAttrs.append(el)
             return
         if self._inHead and tagName not in elements.HEAD_ELEMENTS:
             self.startBody()
-        if tagName == "body":
-            if attrs:
-                self._bodyAttrs.append(attrs)
-            return
-        self.autoCloseStart(tagName)
-        if tagName == "tr" and self._tagStack and self._tagStack[-1] == "table":
-            self.startTag("tbody", {})
-        try:
-            self._handler.startElement(tagName, attrs)
-        except ValueError:
-            self._handler.startElement(tagName)
-            m.die(
-                f"PROGRAMMING ERROR: A <{tagName}> start tag ended up with invalid attributes. Please report this!\n  (Element was still added to the tree, but without attributes.)\n  {attrs!r}",
-                lineNum=attrs.get("bs-line-number"),
-            )
-        self.pushEl(tagName)
+        if len(self._elStack) > 1 and tagName in _AUTO_CLOSE_START_TRIGGERS:
+            self.autoCloseStart(tagName)
+        if tagName == "tr" and len(self._elStack) > 1 and self._curEl._tag == "table":
+            self.startTag(Element.newEmpty("tbody"))
+        parent = self._curEl
+        parent.children.append(el)
+        el.parent = parent
+        last = parent._lastChildEl
+        if last is None:
+            parent._firstChildEl = el
+            parent._lastChildEl = el
+            el._sibOrder = 1.0
+        else:
+            last._nextEl = el
+            el._prevEl = last
+            parent._lastChildEl = el
+            el._sibOrder = last._sibOrder + 1.0
+        if self._index is not None:
+            self._index.registerDuringBuild(el)
+        if tagName == "p":
+            self._pIdx = len(self._elStack)
+        self._elStack.append(el)
+        self._curEl = el
 
     def endTag(self, tagName: str) -> None:
         """Emit a closing tag, auto-closing intermediate open elements when needed."""
-        if self._tagStack and tagName == self._tagStack[-1]:
+        elStack = self._elStack
+        if len(elStack) > 1 and tagName == elStack[-1]._tag:
             # Simple case
-            self.popEl()
-            self._handler.endElement(tagName)
+            elStack.pop()
+            if self._pIdx >= len(elStack):
+                self._pIdx = -1
+            self._curEl = elStack[-1]
             return
         if self._inHead and tagName in elements.HEAD_ELEMENTS:
-            if tagName in self._tagStack:
-                self.autoCloseEnd(tagName)
-                self.popEl()
-                self._handler.endElement(tagName)
+            for i in range(len(elStack) - 1, 0, -1):
+                if elStack[i]._tag == tagName:
+                    del elStack[i:]
+                    if self._pIdx >= i:
+                        self._pIdx = -1
+                    self._curEl = elStack[-1]
+                    break
             return
         self.startBody()
-        if tagName in ("html", "head", "body"):
+        if tagName in _ROOT_TAGS:
             self.autoCloseAll()
             return
-        if tagName in elements.HEADING_ELEMENTS and elements.HEADING_ELEMENTS.intersection(self._tagStack):
+        if tagName in elements.HEADING_ELEMENTS:
             # People regularly close headings with the wrong tag. They can't nest,
             # so when I see a heading end tag, just close whatever heading is open.
-            self.virtualClose(elements.HEADING_ELEMENTS)
+            for i in range(len(elStack) - 1, 0, -1):
+                if elStack[i]._tag in elements.HEADING_ELEMENTS:
+                    del elStack[i:]
+                    if self._pIdx >= i:
+                        self._pIdx = -1
+                    self._curEl = elStack[-1]
+                    return
             return
         if tagName == "li":
             # Per HTML list-item scoping, </li> cannot cross an enclosing <ul>/<ol>.
-            self.virtualClose(["li"], ["ol", "ul"])
+            self.virtualClose(("li",), ("ol", "ul"))
             return
         if tagName in ("dt", "dd"):
             # Per HTML scoping, </dt>/</dd> cannot cross an enclosing <dl>.
-            self.virtualClose([tagName], ["dl"])
+            self.virtualClose((tagName,), ("dl",))
             return
-        if tagName in self._tagStack:
-            self.autoCloseEnd(tagName)
-            self.popEl()
-            self._handler.endElement(tagName)
+        for i in range(len(elStack) - 1, 0, -1):
+            if elStack[i]._tag == tagName:
+                del elStack[i:]
+                if self._pIdx >= i:
+                    self._pIdx = -1
+                self._curEl = elStack[-1]
+                return
 
-    def selfClosedTag(self, tagName: str, attrs: dict[str, str]) -> None:
-        """Emit a start tag immediately followed by its matching end tag."""
-        self.startTag(tagName, attrs)
-        self.endTag(tagName)
+    def selfClosedTag(self, el: Element) -> None:
+        """Emit a void/self-closed element without pushing onto the open-element stack."""
+        tagName = el._tag
+        if tagName in _ROOT_TAGS:
+            if tagName == "html":
+                if el.hasAttrs():
+                    self._htmlAttrs.append(el)
+                self.autoCloseAll()
+                return
+            if tagName == "head":
+                if el.hasAttrs():
+                    self._headAttrs.append(el)
+                self.autoCloseAll()
+                return
+            if self._inHead:
+                self.startBody()
+            if el.hasAttrs():
+                self._bodyAttrs.append(el)
+            self.autoCloseAll()
+            return
+        if self._inHead and tagName not in elements.HEAD_ELEMENTS:
+            self.startBody()
+        if len(self._elStack) > 1 and tagName in _AUTO_CLOSE_START_TRIGGERS:
+            self.autoCloseStart(tagName)
+        if tagName == "tr" and len(self._elStack) > 1 and self._curEl._tag == "table":
+            self.startTag(Element.newEmpty("tbody"))
+        parent = self._curEl
+        parent.children.append(el)
+        el.parent = parent
+        last = parent._lastChildEl
+        if last is None:
+            parent._firstChildEl = el
+            parent._lastChildEl = el
+            el._sibOrder = 1.0
+        else:
+            last._nextEl = el
+            el._prevEl = last
+            parent._lastChildEl = el
+            el._sibOrder = last._sibOrder + 1.0
+        if self._index is not None:
+            self._index.registerDuringBuild(el)
 
     def characters(self, chars: str) -> None:
         """Append character data, transitioning from `<head>` to `<body>` on non-whitespace text."""
-        if self._inHead and not self._tagStack and chars.strip() != "":
+        if not chars:
+            return
+        if self._inHead and len(self._elStack) == 1 and not chars.isspace():
             self.startBody()
-        self._handler.characters(chars)
-
-    def pushEl(self, tagName: str) -> None:
-        """Push `tagName` onto the open-element stack."""
-        self._tagStack.append(tagName)
-
-    def popEl(self) -> None:
-        """Pop the top tag name from the open-element stack."""
-        self._tagStack.pop()
+        children = self._curEl.children
+        if children and isinstance(children[-1], str):
+            children[-1] += chars
+        else:
+            children.append(chars)
 
     def startBody(self) -> None:
         """Transition from `<head>` to `<body>`, closing any remaining head elements."""
         if self._inHead:
             self._inHead = False
-            self.autoCloseAll()
-            self._handler.endElement("head")
-            self._handler.startElement("body")
+            self._pIdx = -1
+            body = Element.newEmpty("body")
+            self._html.children.append(body)
+            body.parent = self._html
+            self._html._linkAppendEl(body)
+            if self._index is not None:
+                self._index.registerDuringBuild(body)
+            self._body = body
+            self._rootContainer = body
+            self._elStack[:] = (body,)
+            self._curEl = body
 
     def autoCloseAll(self) -> None:
-        """Close all elements currently on `_tagStack`."""
-        while self._tagStack:
-            tag = self._tagStack.pop()
-            self._handler.endElement(tag)
+        """Close all open user elements on `_elStack`."""
+        if len(self._elStack) > 1:
+            del self._elStack[1:]
+            self._pIdx = -1
+            self._curEl = self._rootContainer
 
     def autoCloseEnd(self, tagName: str) -> None:
-        """Close all open elements above `tagName` on `_tagStack`."""
-        while self._tagStack[-1] != tagName:
-            endTagName = self._tagStack.pop()
-            self._handler.endElement(endTagName)
+        """Close all open elements above `tagName` on `_elStack`."""
+        elStack = self._elStack
+        while len(elStack) > 1 and elStack[-1]._tag != tagName:
+            elStack.pop()
+        if self._pIdx >= len(elStack):
+            self._pIdx = -1
+        self._curEl = elStack[-1]
 
     def autoCloseStart(self, tagName: str) -> None:
         """Close any HTML elements implicitly terminated by opening `tagName`."""
-        if tagName in elements.AUTO_CLOSE_P_START_ELEMENTS:
-            self.virtualClose(("p",))
+        if len(self._elStack) <= 1:
+            return
+        if self._pIdx >= 0 and tagName in elements.AUTO_CLOSE_P_START_ELEMENTS:
+            del self._elStack[self._pIdx :]
+            self._pIdx = -1
+            self._curEl = self._elStack[-1]
         if rules := elements.AUTO_CLOSE_START_RULES.get(tagName):
             for closeTags, scopes in rules:
                 self.virtualClose(closeTags, scopes)
 
     def virtualClose(self, tags: t.Collection[str], scopes: t.Collection[str] | None = None) -> None:
         """If any tag in `tags` is open within `scopes`, close it and everything nested inside it."""
-        i = len(self._tagStack) - 1
-        while i >= 0:
-            if self._tagStack[i] in tags:
-                # Found the tag to auto-close, pop everything up to and including it
-                closers = self._tagStack[i:]
-                self._tagStack = self._tagStack[0:i]
-                for closeTagName in closers[::-1]:
-                    self._handler.endElement(closeTagName)
+        elStack = self._elStack
+        i = len(elStack) - 1
+        while i > 0:
+            tName = elStack[i]._tag
+            if tName in tags:
+                del elStack[i:]
+                if self._pIdx >= i:
+                    self._pIdx = -1
+                self._curEl = elStack[-1]
                 return
-            elif scopes and self._tagStack[i] in scopes:
-                # Found a scoping element without finding the tag, just stop
+            if scopes and tName in scopes:
                 return
-            else:
-                # Neither the tag nor the scope, keep looking
-                i -= 1
-
-
-def applyAttrs(el: t.ElementT, attrList: list[dict[str, str]]) -> t.ElementT:
-    """Merge a sequence of attribute dicts onto `el`, concatenating `class` values."""
-    for attrs in attrList:
-        for k, v in attrs.items():
-            if k == "class" and el.get("class"):
-                el.set(k, el.get(k, "") + " " + v)
-            else:
-                el.set(k, v)
-    return el
+            i -= 1

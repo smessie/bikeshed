@@ -7,8 +7,15 @@ import re
 from ... import messages as m
 from ... import t
 from .. import elements
+from ..tree import Element
 from . import autolinks, css, html, macros, markdown
 from .nodes import (
+    _AUTO_CLOSE_END_TAGS,
+    _AUTO_CLOSE_START_TAGS,
+    _DIRECT_PARENT_CONTAINERS,
+    _TAG_CONTEXT_REQS,
+    Comment,
+    Doctype,
     EmphDelim,
     EndTag,
     ParserNode,
@@ -18,7 +25,7 @@ from .nodes import (
     SafeText,
     SelfClosedTag,
     StartTag,
-    escapeAttr,
+    TagStackEntry,
 )
 from .result import Err, Ok, isOk
 from .stream import Stream
@@ -34,23 +41,71 @@ if t.TYPE_CHECKING:
 #  smaller chunks; it doesn't affect correctness.)
 POSSIBLE_NODE_START_CHARS = "&<>`'~[]{}()\\—-|" + autolinks.BRACKET_AUTOLINK_CHARS
 POSSIBLE_NODE_START_RE = re.compile(f"[{re.escape(POSSIBLE_NODE_START_CHARS)}]")
-ACTUAL_NODE_START_CHARS = "&<>`'~[{|\\—-"
+ACTUAL_NODE_START_CHARS = "&<`'~[{|\\—-"
 ACTUAL_NODE_START_SET = frozenset(ACTUAL_NODE_START_CHARS)
-_ACTUAL_NODE_START_RE = re.compile(f"[{re.escape(ACTUAL_NODE_START_CHARS)}]")
-_ACTUAL_LINE_STOP_RE = re.compile(f"[\n{re.escape(ACTUAL_NODE_START_CHARS)}]")
+_ACTUAL_NODE_START_RE = re.compile(r"[&<`'\[|\\]|--\n|—\n|~~~|\{\{|\{\^")
+# Line-stop patterns use a single character class (no top-level `|`) so CPython's regex engine uses
+# its C-level charset fast-scan; `--\n` is caught right before breaking on `\n`.
+_ACTUAL_LINE_STOP_RE = re.compile(r"[\n&<`'\[|\\{~—]")
+_OPAQUE_NODE_START_SET = frozenset("&<`~[\\—-")
+_OPAQUE_NODE_START_RE = re.compile(r"[&<`\[\\]|--\n|—\n|~~~")
 _PROD_NODE_START_CHARS = "".join(dict.fromkeys(ACTUAL_NODE_START_CHARS + css.PROD_GRAMMAR_START_CHARS))
 _PROD_NODE_START_SET = frozenset(_PROD_NODE_START_CHARS)
-_PROD_NODE_START_RE = re.compile(f"[{re.escape(_PROD_NODE_START_CHARS)}]")
-_PROD_LINE_STOP_RE = re.compile(f"[\n{re.escape(_PROD_NODE_START_CHARS)}]")
+_PROD_NODE_START_RE = re.compile(
+    f"[{re.escape(''.join(c for c in _PROD_NODE_START_CHARS if c not in ('-', '—', '~')))}]|--\\n|—\\n|~~~",
+)
+_PROD_LINE_STOP_RE = re.compile(
+    f"[\\n{re.escape(''.join(c for c in _PROD_NODE_START_CHARS if c != '-'))}]",
+)
 _PROD_POSSIBLE_NODE_START_CHARS = "".join(dict.fromkeys(POSSIBLE_NODE_START_CHARS + css.PROD_GRAMMAR_START_CHARS))
 _PROD_POSSIBLE_NODE_START_RE = re.compile(f"[{re.escape(_PROD_POSSIBLE_NODE_START_CHARS)}]")
 _EMPH_NODE_START_CHARS = ACTUAL_NODE_START_CHARS + "*"
 _EMPH_NODE_START_SET = frozenset(_EMPH_NODE_START_CHARS)
-_EMPH_NODE_START_RE = re.compile(f"[{re.escape(_EMPH_NODE_START_CHARS)}]")
-_EMPH_LINE_STOP_RE = re.compile(f"[\n{re.escape(_EMPH_NODE_START_CHARS)}]")
+_EMPH_NODE_START_RE = re.compile(r"[&<`'\[|\\*]|--\n|—\n|~~~|\{\{|\{\^")
+_EMPH_LINE_STOP_RE = re.compile(r"[\n&<`'\[|\\*{~—]")
 _EMPH_POSSIBLE_NODE_START_RE = re.compile(f"[{re.escape(POSSIBLE_NODE_START_CHARS + '*')}]")
 _RAW_HTML_START_RE = re.compile(r"[&<]")
+_SIMPLE_START_TAG_RE = re.compile(r"<([a-zA-Z][a-zA-Z0-9._-]*)>")
+_SIMPLE_END_TAG_RE = re.compile(r"</([a-zA-Z][a-zA-Z0-9._-]*)>")
+_SPECIAL_START_TAGS = frozenset(("l", "bs-macro", "title", "pre", "script", "style", "xmp"))
 emdashRe = re.compile(r"(?:(?<!-)(—|--))\n\s*(?=\S)")
+
+# Lookup table keyed by `(inOpaque, inProd, inEmph, stopLine)` -> `(startSet, scanRe)`.
+# Only 8 of the 16 bool combinations are reachable because `inEmph` is always False when
+# `inOpaque` or `inProd` is True, and `stopLine` is always False when `inOpaque` is True.
+_INLINE_MODE_TABLE: dict[tuple[bool, bool, bool, bool], tuple[frozenset[str], t.Pattern]] = {
+    (True, True, False, False): (_PROD_NODE_START_SET, _PROD_NODE_START_RE),
+    (False, True, False, False): (_PROD_NODE_START_SET, _PROD_NODE_START_RE),
+    (False, True, False, True): (_PROD_NODE_START_SET, _PROD_LINE_STOP_RE),
+    (False, False, True, False): (_EMPH_NODE_START_SET, _EMPH_NODE_START_RE),
+    (False, False, True, True): (_EMPH_NODE_START_SET, _EMPH_LINE_STOP_RE),
+    (True, False, False, False): (_OPAQUE_NODE_START_SET, _OPAQUE_NODE_START_RE),
+    (False, False, False, False): (ACTUAL_NODE_START_SET, _ACTUAL_NODE_START_RE),
+    (False, False, False, True): (ACTUAL_NODE_START_SET, _ACTUAL_LINE_STOP_RE),
+}
+_INLINE_MODE_SEARCH_TABLE: dict[
+    tuple[bool, bool, bool, bool],
+    tuple[frozenset[str], t.Callable[..., re.Match[str] | None]],
+] = {k: (startSet, rx.search) for k, (startSet, rx) in _INLINE_MODE_TABLE.items()}
+
+
+def _getInlineMode(
+    inOpaque: bool,
+    inProd: bool,
+    inEmph: bool,
+    stopLine: bool,
+    *,
+    s: Stream | None = None,
+    pos: int = 0,
+) -> tuple[frozenset[str], t.Pattern]:
+    """Look up `(startSet, scanRe)` for the active inline parser state, dying loudly on unexpected states."""
+    if mode := _INLINE_MODE_TABLE.get((inOpaque, inProd, inEmph, stopLine)):
+        return mode
+    m.die(
+        f"PROGRAMMING ERROR: Unhandled inline parser mode (inOpaque={inOpaque}, inProd={inProd}, inEmph={inEmph}, stopLine={stopLine}). Please report this!",
+        lineNum=s.loc(pos) if s is not None else None,
+    )
+    return (ACTUAL_NODE_START_SET, _ACTUAL_LINE_STOP_RE if stopLine else _ACTUAL_NODE_START_RE)
 
 
 def _stripIndentAfterNewlines(text: str, indent: int, numIndents: int) -> str:
@@ -147,6 +202,7 @@ def parseInlineNodes(
     When `atLineStart` is True, `start` is treated as column 0 of the logical line
     (e.g. after a list marker) so leading fenced code blocks are recognized.
     """
+    # pylint: disable=unidiomatic-typecheck,protected-access  # Exact concrete-node checks and direct TagStack slot reads keep the hot loop fast.
     if s.config.rawHtml:
         assert not stopAtNewline
         return _parseRawHtmlNodes(s, start)
@@ -162,90 +218,474 @@ def parseInlineNodes(
     end = s.length
     i = start
     openEls = s.openEls
-    cssEnabled = s.config.css
-    mdInline = s.config.markdownInline
-    indent = s.config.indent
+    tags = openEls.tags
+    tagCounts = openEls._tagCounts
+    blockParents = openEls._blockParents
+    opaqueTags = openEls.opaqueTags
+    metadataSpans = s.metadataSpans
+    cfg = s.config
+    cssEnabled = cfg.css
+    cfgInProd = cfg.inProd
+    mdInline = cfg.markdownInline
+    algoEnabled = cfg.algorithm
+    indent = cfg.indent
 
-    inOpaque = False
-    inProd = False
-    inEmph = False
-    startSet: frozenset[str] = ACTUAL_NODE_START_SET
-    scanRe: t.Pattern = _ACTUAL_NODE_START_RE
+    modeTable = _INLINE_MODE_SEARCH_TABLE
+    simpleStartMatch = _SIMPLE_START_TAG_RE.match
+    simpleEndMatch = _SIMPLE_END_TAG_RE.match
+    shorthandVarMatch = autolinks.SHORTHAND_VARIABLE_RE.match
+    specialStartTags = _SPECIAL_START_TAGS
+    voidEls = elements.VOID_ELEMENTS
+    autoCloseStartTags = _AUTO_CLOSE_START_TAGS
+    autoCloseEndTags = _AUTO_CLOSE_END_TAGS
+    autoCloseStartRules = elements.AUTO_CLOSE_START_RULES
+    autoCloseEndRules = elements.AUTO_CLOSE_END_RULES
+    directParentContainers = _DIRECT_PARENT_CONTAINERS
+    tagContextReqs = _TAG_CONTEXT_REQS
 
-    def refreshMode() -> None:
-        nonlocal inOpaque, inProd, inEmph, startSet, scanRe
-        inOpaque = openEls.inOpaqueElement()
-        inProd = cssEnabled and s.inProdElement()
-        inEmph = mdInline and not inOpaque and not inProd
-        stopLine = stopAtNewline and not inOpaque
-        if inProd:
-            startSet = _PROD_NODE_START_SET
-            scanRe = _PROD_LINE_STOP_RE if stopLine else _PROD_NODE_START_RE
-        elif inEmph:
-            startSet = _EMPH_NODE_START_SET
-            scanRe = _EMPH_LINE_STOP_RE if stopLine else _EMPH_NODE_START_RE
-        else:
-            startSet = ACTUAL_NODE_START_SET
-            scanRe = _ACTUAL_LINE_STOP_RE if stopLine else _ACTUAL_NODE_START_RE
-
-    def emitRaw(node: RawText, canMerge: bool) -> None:
-        nonlocal lastNode, heldLast, heldCanMerge
-        if not inOpaque:
-            if minIndent > 0 and "\n" in node.text and node.s is s:
-                node.text = _stripIndentAfterNewlines(node.text, indent, minIndent)
-            node.curlifyApostrophes(lastNode)
-        if heldLast and heldCanMerge and canMerge and isinstance(lastNode, RawText) and lastNode.end == node.start:
-            lastNode.text += node.text
-            lastNode.end = node.end
-        else:
-            if heldLast:
-                assert lastNode is not None
-                nodes.append(lastNode)
-            lastNode = node
-            heldLast = True
-            heldCanMerge = canMerge
-
-    refreshMode()
+    inOpaque = openEls._opaqueCount > 0
+    inProd = cssEnabled and (cfgInProd or openEls._prodCount > 0)
+    inEmph = mdInline and not inOpaque and not inProd
+    stopLine = stopAtNewline and not inOpaque
+    mode = modeTable.get((inOpaque, inProd, inEmph, stopLine))
+    if mode is not None:
+        startSet, scanSearch = mode
+    else:
+        startSet, scanRe = _getInlineMode(inOpaque, inProd, inEmph, stopLine, s=s, pos=i)
+        scanSearch = scanRe.search
 
     while i < end:
         ch = chars[i]
-        if stopAtNewline and ch == "\n" and not inOpaque:
-            break
-        if ch in startSet:
-            isAtLineStart = atLineStart and lastNode is None and (textStart == -1 or chars[textStart:i].strip() == "")
-            res = parseNode(s, i, atLineStart=isAtLineStart, parseFast=True, inOpaque=inOpaque, inProd=inProd)
-            if isOk(res):
-                if textStart != -1:
-                    emitRaw(RawText.fromStream(s, textStart, i), canMerge=True)
-                    textStart = -1
-
-                val, nextI, _ = res
-                wasOpaque = inOpaque
-                s.observeResult(res)
-                refreshMode()
-                if isinstance(val, list):
-                    # Macro expansions are parsed in a child Stream, so `val[0].s is not s` identifies them.
-                    if (
-                        onMacroNodes is not None
-                        and not wasOpaque
-                        and val
-                        and val[0].s is not None
-                        and val[0].s is not s
-                    ):
-                        onMacroNodes(val, s.col(i) == 1)
-                    items: t.Sequence[ParserNode] = val
+        if ch not in startSet:
+            if stopLine and ch == "\n":
+                break
+            if textStart == -1:
+                textStart = i
+            scanFrom = i + 1
+            match = scanSearch(chars, scanFrom)
+            if match is None:
+                i = end
+                break
+            i = match.start()
+            ch = chars[i]
+            if stopLine and ch == "\n":
+                if i - 2 >= scanFrom and chars[i - 1] == "-" and chars[i - 2] == "-" and (i < 3 or chars[i - 3] != "-"):
+                    i -= 2
+                    ch = "-"
                 else:
-                    items = (val,)
+                    break
 
-                for item in items:
-                    if isinstance(item, SafeText):
+        # Fast inline path for common attribute-less `<tag>` and `</tag>` HTML tags
+        # (avoids parseNode -> parseAngleStart -> html.parseStartTag/parseEndTag -> Ok() -> TagStack.update).
+        if ch == "<" and i + 2 < end and (metadataSpans is None or i not in metadataSpans):
+            if chars[i + 1] == "/":
+                mEnd = simpleEndMatch(chars, i)
+                if mEnd is not None:
+                    rawTag = mEnd.group(1)
+                    tag = rawTag if rawTag.islower() else rawTag.lower()
+                    if tag != "l" and tag not in voidEls:
+                        if textStart != -1:
+                            txt = chars[textStart:i]
+                            rawNode: RawText | None = None
+                            if not inOpaque:
+                                if minIndent > 0 and "\n" in txt:
+                                    txt = _stripIndentAfterNewlines(txt, indent, minIndent)
+                                if "'" in txt:
+                                    rawNode = RawText.fromParts(s, textStart, i, txt)
+                                    rawNode.curlifyApostrophes(lastNode)
+                                    txt = rawNode.text
+                            if heldLast and heldCanMerge and type(lastNode) is RawText and lastNode.end == textStart:
+                                lastNode.text += txt
+                                lastNode.end = i
+                            else:
+                                if heldLast:
+                                    assert lastNode is not None
+                                    nodes.append(lastNode)
+                                lastNode = RawText.fromParts(s, textStart, i, txt) if rawNode is None else rawNode
+                                heldLast = True
+                                heldCanMerge = True
+                            textStart = -1
+                        nextI = mEnd.end()
+                        endNode = EndTag.fromParts(s, i, nextI, tag)
+                        if (
+                            tags
+                            and tags[-1].startTag.tag == tag
+                            and type(tags[-1]) is TagStackEntry
+                            and (tag not in autoCloseEndTags or (tag not in autoCloseEndRules and not openEls._pCount))
+                        ):
+                            entry = tags.pop()
+                            if tag in directParentContainers:
+                                openEls._containerCount -= 1
+                            elif tag == "p":
+                                openEls._pCount -= 1
+                            tagCounts[tag] -= 1
+                            if entry.isOpaque or entry.isProd:
+                                if entry.isOpaque:
+                                    openEls._opaqueCount -= 1
+                                if entry.isProd:
+                                    openEls._prodCount -= 1
+                                newOpaque = openEls._opaqueCount > 0
+                                newProd = cssEnabled and (cfgInProd or openEls._prodCount > 0)
+                                if newOpaque != inOpaque or newProd != inProd:
+                                    inOpaque = newOpaque
+                                    inProd = newProd
+                                    inEmph = mdInline and not inOpaque and not inProd
+                                    stopLine = stopAtNewline and not inOpaque
+                                    mode = modeTable.get((inOpaque, inProd, inEmph, stopLine))
+                                    if mode is not None:
+                                        startSet, scanSearch = mode
+                                    else:
+                                        startSet, scanRe = _getInlineMode(
+                                            inOpaque,
+                                            inProd,
+                                            inEmph,
+                                            stopLine,
+                                            s=s,
+                                            pos=i,
+                                        )
+                                        scanSearch = scanRe.search
+                        else:
+                            openEls.update(endNode)
+                            newOpaque = openEls._opaqueCount > 0
+                            newProd = cssEnabled and (cfgInProd or openEls._prodCount > 0)
+                            if newOpaque != inOpaque or newProd != inProd:
+                                inOpaque = newOpaque
+                                inProd = newProd
+                                inEmph = mdInline and not inOpaque and not inProd
+                                stopLine = stopAtNewline and not inOpaque
+                                mode = modeTable.get((inOpaque, inProd, inEmph, stopLine))
+                                if mode is not None:
+                                    startSet, scanSearch = mode
+                                else:
+                                    startSet, scanRe = _getInlineMode(
+                                        inOpaque,
+                                        inProd,
+                                        inEmph,
+                                        stopLine,
+                                        s=s,
+                                        pos=i,
+                                    )
+                                    scanSearch = scanRe.search
+                        if heldLast:
+                            assert lastNode is not None
+                            nodes.append(lastNode)
+                        nodes.append(endNode)
+                        lastNode = endNode
+                        heldLast = False
+                        heldCanMerge = False
+                        i = nextI
+                        continue
+            else:
+                mStart = simpleStartMatch(chars, i)
+                if mStart is not None:
+                    rawTag = mStart.group(1)
+                    tag = rawTag if rawTag.islower() else rawTag.lower()
+                    if tag not in specialStartTags and tag not in voidEls:
+                        if textStart != -1:
+                            txt = chars[textStart:i]
+                            rawNode = None
+                            if not inOpaque:
+                                if minIndent > 0 and "\n" in txt:
+                                    txt = _stripIndentAfterNewlines(txt, indent, minIndent)
+                                if "'" in txt:
+                                    rawNode = RawText.fromParts(s, textStart, i, txt)
+                                    rawNode.curlifyApostrophes(lastNode)
+                                    txt = rawNode.text
+                            if heldLast and heldCanMerge and type(lastNode) is RawText and lastNode.end == textStart:
+                                lastNode.text += txt
+                                lastNode.end = i
+                            else:
+                                if heldLast:
+                                    assert lastNode is not None
+                                    nodes.append(lastNode)
+                                lastNode = RawText.fromParts(s, textStart, i, txt) if rawNode is None else rawNode
+                                heldLast = True
+                                heldCanMerge = True
+                            textStart = -1
+                        nextI = mStart.end()
+                        st = StartTag.fromElement(Element.newEmpty(tag), s, i, nextI)
+                        if (
+                            tag not in tagContextReqs
+                            and not (
+                                tags and tag in autoCloseStartTags and (tag in autoCloseStartRules or openEls._pCount)
+                            )
+                            and not (
+                                openEls._containerCount
+                                and tags
+                                and tags[-1].startTag.tag in directParentContainers
+                                and not (blockParents and blockParents[-1][0] >= len(tags))
+                            )
+                        ):
+                            entry = object.__new__(TagStackEntry)
+                            entry.startTag = st
+                            isOp = tag in opaqueTags
+                            entry.isOpaque = isOp
+                            entry.isProd = False
+                            tags.append(entry)
+                            if tag in directParentContainers:
+                                openEls._containerCount += 1
+                            elif tag == "p":
+                                openEls._pCount += 1
+                            tagCounts[tag] = tagCounts.get(tag, 0) + 1
+                            if isOp:
+                                openEls._opaqueCount += 1
+                                if not inOpaque:
+                                    inOpaque = True
+                                    inEmph = False
+                                    stopLine = False
+                                    mode = modeTable.get((True, inProd, False, False))
+                                    if mode is not None:
+                                        startSet, scanSearch = mode
+                                    else:
+                                        startSet, scanRe = _getInlineMode(True, inProd, False, False, s=s, pos=i)
+                                        scanSearch = scanRe.search
+                        else:
+                            openEls.update(st)
+                            newOpaque = openEls._opaqueCount > 0
+                            newProd = cssEnabled and (cfgInProd or openEls._prodCount > 0)
+                            if newOpaque != inOpaque or newProd != inProd:
+                                inOpaque = newOpaque
+                                inProd = newProd
+                                inEmph = mdInline and not inOpaque and not inProd
+                                stopLine = stopAtNewline and not inOpaque
+                                mode = modeTable.get((inOpaque, inProd, inEmph, stopLine))
+                                if mode is not None:
+                                    startSet, scanSearch = mode
+                                else:
+                                    startSet, scanRe = _getInlineMode(
+                                        inOpaque,
+                                        inProd,
+                                        inEmph,
+                                        stopLine,
+                                        s=s,
+                                        pos=i,
+                                    )
+                                    scanSearch = scanRe.search
+                        if heldLast:
+                            assert lastNode is not None
+                            nodes.append(lastNode)
+                        nodes.append(st)
+                        lastNode = st
+                        heldLast = False
+                        heldCanMerge = False
+                        i = nextI
+                        continue
+
+        # Fast inline path for `|var|` algorithm variables (avoids parseNode + Ok + throwaway list).
+        if ch == "|" and not inProd and not inOpaque and algoEnabled:
+            mVar = shorthandVarMatch(chars, i)
+            if mVar is not None:
+                if textStart != -1:
+                    txt = chars[textStart:i]
+                    rawNode = None
+                    if minIndent > 0 and "\n" in txt:
+                        txt = _stripIndentAfterNewlines(txt, indent, minIndent)
+                    if "'" in txt:
+                        rawNode = RawText.fromParts(s, textStart, i, txt)
+                        rawNode.curlifyApostrophes(lastNode)
+                        txt = rawNode.text
+                    if heldLast and heldCanMerge and type(lastNode) is RawText and lastNode.end == textStart:
+                        lastNode.text += txt
+                        lastNode.end = i
+                    else:
+                        if heldLast:
+                            assert lastNode is not None
+                            nodes.append(lastNode)
+                        lastNode = RawText.fromParts(s, textStart, i, txt) if rawNode is None else rawNode
+                        heldLast = True
+                        heldCanMerge = True
+                    textStart = -1
+                nextI = mVar.end()
+                varEl = Element.newEmpty("var")
+                varEl.bsAutolinkSyntax = mVar[0]
+                st = StartTag.fromElement(varEl, s, i, i + 1)
+                if (
+                    openEls._containerCount
+                    and tags
+                    and tags[-1].startTag.tag in directParentContainers
+                    and not (blockParents and blockParents[-1][0] >= len(tags))
+                ):
+                    openEls.verifyDirectParent("var", st)
+                varTxt = chars[i + 1 : nextI - 1]
+                if minIndent > 0 and "\n" in varTxt:
+                    varTxt = _stripIndentAfterNewlines(varTxt, indent, minIndent)
+                varNode = RawText.fromParts(s, i + 1, nextI - 1, varTxt)
+                endNode = EndTag.fromParts(s, nextI - 1, nextI, "var", st)
+                st.endTag = endNode
+                if heldLast:
+                    assert lastNode is not None
+                    nodes.append(lastNode)
+                    heldLast = False
+                    heldCanMerge = False
+                nodes.append(st)
+                nodes.append(varNode)
+                nodes.append(endNode)
+                lastNode = endNode
+                i = nextI
+                continue
+            # Not in prod/opaque and didn't match `|var|`, so parseNode would return Err.
+            if textStart == -1:
+                textStart = i
+            scanFrom = i + 1
+            match = scanSearch(chars, scanFrom)
+            if match is None:
+                i = end
+                break
+            i = match.start()
+            if stopLine and chars[i] == "\n":
+                if i - 2 >= scanFrom and chars[i - 1] == "-" and chars[i - 2] == "-" and (i < 3 or chars[i - 3] != "-"):
+                    i -= 2
+                else:
+                    break
+            continue
+
+        isAtLineStart = atLineStart and lastNode is None and (textStart == -1 or chars[textStart:i].strip() == "")
+        res = parseNode(s, i, atLineStart=isAtLineStart, parseFast=True, inOpaque=inOpaque, inProd=inProd)
+        if isOk(res):
+            if textStart != -1:
+                txt = chars[textStart:i]
+                rawNode = None
+                if not inOpaque:
+                    if minIndent > 0 and "\n" in txt:
+                        txt = _stripIndentAfterNewlines(txt, indent, minIndent)
+                    if "'" in txt:
+                        rawNode = RawText.fromParts(s, textStart, i, txt)
+                        rawNode.curlifyApostrophes(lastNode)
+                        txt = rawNode.text
+                if heldLast and heldCanMerge and type(lastNode) is RawText and lastNode.end == textStart:
+                    lastNode.text += txt
+                    lastNode.end = i
+                else:
+                    if heldLast:
+                        assert lastNode is not None
+                        nodes.append(lastNode)
+                    lastNode = RawText.fromParts(s, textStart, i, txt) if rawNode is None else rawNode
+                    heldLast = True
+                    heldCanMerge = True
+                textStart = -1
+
+            val, nextI, _ = res
+            if isinstance(val, list):
+                wasOpaque = inOpaque
+                nVal = len(val)
+                # Fast path for balanced inline autolink/shorthand wrappers (e.g. [<a>, text, </a>] or
+                # [<code>, <a>, text, </a>, </code>]): net stack delta is 0, so only verifyDirectParent
+                # is needed and the middle text node can be emitted directly without merge/newline checks.
+                if (
+                    nVal == 3
+                    and type(val[0]) is StartTag
+                    and val[0].s is s
+                    and val[0].tag in ("a", "var", "code")
+                    and (type(val[1]) is SafeText or type(val[1]) is RawText)
+                    and type(val[2]) is EndTag
+                    and val[2].tag == val[0].tag
+                ):
+                    if (
+                        openEls._containerCount
+                        and tags
+                        and tags[-1].startTag.tag in directParentContainers
+                        and not (blockParents and blockParents[-1][0] >= len(tags))
+                    ):
+                        openEls.verifyDirectParent(val[0].tag, val[0])
+                    midNode: RawText = RawText.fromSafeText(val[1]) if type(val[1]) is SafeText else val[1]  # type: ignore[assignment]
+                    if not inOpaque:
+                        if minIndent > 0 and "\n" in midNode.text and midNode.s is s:
+                            midNode.text = _stripIndentAfterNewlines(midNode.text, indent, minIndent)
+                        if "'" in midNode.text:
+                            midNode.curlifyApostrophes(val[0])
+                    if heldLast:
+                        assert lastNode is not None
+                        nodes.append(lastNode)
+                        heldLast = False
+                        heldCanMerge = False
+                    nodes.append(val[0])
+                    nodes.append(midNode)
+                    nodes.append(val[2])
+                    lastNode = val[2]
+                    i = nextI
+                    continue
+                if (
+                    nVal == 5
+                    and type(val[0]) is StartTag
+                    and val[0].s is s
+                    and val[0].tag == "code"
+                    and type(val[1]) is StartTag
+                    and val[1].tag == "a"
+                    and (type(val[2]) is SafeText or type(val[2]) is RawText)
+                    and type(val[3]) is EndTag
+                    and val[3].tag == "a"
+                    and type(val[4]) is EndTag
+                    and val[4].tag == "code"
+                ):
+                    if (
+                        openEls._containerCount
+                        and tags
+                        and tags[-1].startTag.tag in directParentContainers
+                        and not (blockParents and blockParents[-1][0] >= len(tags))
+                    ):
+                        openEls.verifyDirectParent("code", val[0])
+                    midNode = RawText.fromSafeText(val[2]) if type(val[2]) is SafeText else val[2]  # type: ignore[assignment]
+                    if not inOpaque:
+                        if minIndent > 0 and "\n" in midNode.text and midNode.s is s:
+                            midNode.text = _stripIndentAfterNewlines(midNode.text, indent, minIndent)
+                        if "'" in midNode.text:
+                            midNode.curlifyApostrophes(val[1])
+                    if heldLast:
+                        assert lastNode is not None
+                        nodes.append(lastNode)
+                        heldLast = False
+                        heldCanMerge = False
+                    nodes.append(val[0])
+                    nodes.append(val[1])
+                    nodes.append(midNode)
+                    nodes.append(val[3])
+                    nodes.append(val[4])
+                    lastNode = val[4]
+                    i = nextI
+                    continue
+                s.observeNodes(val)
+                newOpaque = openEls._opaqueCount > 0
+                newProd = cssEnabled and (cfgInProd or openEls._prodCount > 0)
+                if newOpaque != inOpaque or newProd != inProd:
+                    inOpaque = newOpaque
+                    inProd = newProd
+                    inEmph = mdInline and not inOpaque and not inProd
+                    stopLine = stopAtNewline and not inOpaque
+                    mode = modeTable.get((inOpaque, inProd, inEmph, stopLine))
+                    if mode is not None:
+                        startSet, scanSearch = mode
+                    else:
+                        startSet, scanRe = _getInlineMode(inOpaque, inProd, inEmph, stopLine, s=s, pos=i)
+                        scanSearch = scanRe.search
+                # Macro expansions are parsed in a child Stream, so `val[0].s is not s` identifies them.
+                if onMacroNodes is not None and not wasOpaque and val and val[0].s is not None and val[0].s is not s:
+                    onMacroNodes(val, s.col(i) == 1)
+                for item in val:
+                    if type(item) is SafeText:
                         item = RawText.fromSafeText(item)
-                    if isinstance(item, RawText) and not isinstance(item, EmphDelim):
-                        # Only merge RawText nodes belonging to this stream whose emitted
-                        # newlines match their source line span (not line-ending em-dashes),
-                        # so downstream `node.line + j` line tracking stays accurate.
+                    if type(item) is RawText:
                         nodeCanMerge = item.s is s and item.text.count("\n") == chars.count("\n", item.start, item.end)
-                        emitRaw(item, nodeCanMerge)
+                        if not inOpaque:
+                            if minIndent > 0 and "\n" in item.text and item.s is s:
+                                item.text = _stripIndentAfterNewlines(item.text, indent, minIndent)
+                            if "'" in item.text:
+                                item.curlifyApostrophes(lastNode)
+                        if (
+                            heldLast
+                            and heldCanMerge
+                            and nodeCanMerge
+                            and type(lastNode) is RawText
+                            and lastNode.end == item.start
+                        ):
+                            lastNode.text += item.text
+                            lastNode.end = item.end
+                        else:
+                            if heldLast:
+                                assert lastNode is not None
+                                nodes.append(lastNode)
+                            lastNode = item
+                            heldLast = True
+                            heldCanMerge = nodeCanMerge
                     else:
                         if heldLast:
                             assert lastNode is not None
@@ -254,23 +694,101 @@ def parseInlineNodes(
                         lastNode = item
                         heldLast = False
                         heldCanMerge = False
-                i = nextI
-                continue
+            elif type(val) is RawText or type(val) is SafeText:
+                rawItem: RawText = RawText.fromSafeText(val) if type(val) is SafeText else val  # type: ignore[assignment]
+                nodeCanMerge = rawItem.s is s and rawItem.text.count("\n") == chars.count(
+                    "\n",
+                    rawItem.start,
+                    rawItem.end,
+                )
+                if not inOpaque:
+                    if minIndent > 0 and "\n" in rawItem.text and rawItem.s is s:
+                        rawItem.text = _stripIndentAfterNewlines(rawItem.text, indent, minIndent)
+                    if "'" in rawItem.text:
+                        rawItem.curlifyApostrophes(lastNode)
+                if (
+                    heldLast
+                    and heldCanMerge
+                    and nodeCanMerge
+                    and type(lastNode) is RawText
+                    and lastNode.end == rawItem.start
+                ):
+                    lastNode.text += rawItem.text
+                    lastNode.end = rawItem.end
+                else:
+                    if heldLast:
+                        assert lastNode is not None
+                        nodes.append(lastNode)
+                    lastNode = rawItem
+                    heldLast = True
+                    heldCanMerge = nodeCanMerge
+            else:
+                vt = type(val)
+                if vt is not EmphDelim and vt is not Comment and vt is not Doctype:
+                    openEls.update(val)
+                    newOpaque = openEls._opaqueCount > 0
+                    newProd = cssEnabled and (cfgInProd or openEls._prodCount > 0)
+                    if newOpaque != inOpaque or newProd != inProd:
+                        inOpaque = newOpaque
+                        inProd = newProd
+                        inEmph = mdInline and not inOpaque and not inProd
+                        stopLine = stopAtNewline and not inOpaque
+                        mode = modeTable.get((inOpaque, inProd, inEmph, stopLine))
+                        if mode is not None:
+                            startSet, scanSearch = mode
+                        else:
+                            startSet, scanRe = _getInlineMode(inOpaque, inProd, inEmph, stopLine, s=s, pos=i)
+                            scanSearch = scanRe.search
+                if heldLast:
+                    assert lastNode is not None
+                    nodes.append(lastNode)
+                nodes.append(val)
+                lastNode = val
+                heldLast = False
+                heldCanMerge = False
+            i = nextI
+            continue
 
         if textStart == -1:
             textStart = i
-        match = scanRe.search(chars, i + 1)
-        i = match.start() if match else end
+        scanFrom = i + 1
+        match = scanSearch(chars, scanFrom)
+        if match is None:
+            i = end
+            break
+        i = match.start()
+        if stopLine and chars[i] == "\n":
+            if i - 2 >= scanFrom and chars[i - 1] == "-" and chars[i - 2] == "-" and (i < 3 or chars[i - 3] != "-"):
+                i -= 2
+            else:
+                break
 
     if textStart != -1:
-        emitRaw(RawText.fromStream(s, textStart, i), canMerge=True)
+        txt = chars[textStart:i]
+        rawNode = None
+        if not inOpaque:
+            if minIndent > 0 and "\n" in txt:
+                txt = _stripIndentAfterNewlines(txt, indent, minIndent)
+            if "'" in txt:
+                rawNode = RawText.fromParts(s, textStart, i, txt)
+                rawNode.curlifyApostrophes(lastNode)
+                txt = rawNode.text
+        if heldLast and heldCanMerge and type(lastNode) is RawText and lastNode.end == textStart:
+            lastNode.text += txt
+            lastNode.end = i
+        else:
+            if heldLast:
+                assert lastNode is not None
+                nodes.append(lastNode)
+            lastNode = RawText.fromParts(s, textStart, i, txt) if rawNode is None else rawNode
+            heldLast = True
     if heldLast:
         assert lastNode is not None
         nodes.append(lastNode)
-    if stopAtNewline and i < end and chars[i] == "\n" and not inOpaque:
+    if stopLine and i < end and chars[i] == "\n":
         i += 1
-    if not stopAtNewline and mdInline:
-        nodes = markdown.resolveEmphasis(nodes, s.config.blockElements)
+    if not stopAtNewline and mdInline and openEls.hasEmphDelim:
+        nodes = markdown.resolveEmphasis(nodes, cfg.blockElements)
     return nodes, i
 
 
@@ -462,12 +980,16 @@ def parseNode(
     Hot-path callers (`parseInlineNodes()`, `parseAnything()`) pass `parseFast=True`
     to skip redundant EOF, `rawHtml`, `startSet`, and tag-stack checks.
     """
+    # pylint: disable=protected-access
+    chars = s.chars
+    length = s.length
+    cfg = s.config
     node: ParserNode | list[ParserNode] | None
     if not parseFast:
-        if s.eof(start):
+        if start >= length:
             return Err(start)
-        first1 = s.chars[start]
-        if s.config.rawHtml:
+        first1 = chars[start]
+        if cfg.rawHtml:
             if first1 == "&":
                 return _parseCharRefNode(s, start)
             if first1 == "<":
@@ -478,214 +1000,229 @@ def parseNode(
             return Err(start)
 
         inOpaque = s.inOpaqueElement()
-        inProd = s.config.css and s.inProdElement()
-        inEmph = s.config.markdownInline and not inOpaque and not inProd
+        inProd = cfg.css and s.inProdElement()
+        inEmph = cfg.markdownInline and not inOpaque and not inProd
         startSet = _PROD_NODE_START_SET if inProd else (_EMPH_NODE_START_SET if inEmph else ACTUAL_NODE_START_SET)
         if first1 not in startSet:
             return Err(start)
     else:
-        first1 = s.chars[start]
+        first1 = chars[start]
+
+    if first1 == "<":
+        node, i, _ = parseAngleStart(s, start)
+        if node is not None:
+            return Ok(node, i)
+        nextCh = chars[start + 1] if start + 1 < length else ""
+        if nextCh == "<":
+            if cfg.css:
+                if s.openEls._tagCounts.get("a", 0):
+                    m.die(
+                        "Parsed a CSS production autolink (<<foo>>) inside of an <a> or another autolink. Either close the <a> properly, or escape the autolink.",
+                        lineNum=s.loc(start),
+                    )
+                    return Ok(SafeText.fromStream(s, start, start + 2), start + 2)
+                prodRes = css.parseCSSProduction(s, start)
+                if isOk(prodRes):
+                    return prodRes
+        elif nextCh == "{" and cfg.markup and not inOpaque:
+            if cfg.idl and start + 2 < length and chars[start + 2] == "{":
+                # Catch things like `{{Promise}}<{{Foo}}>` from being parsed as element links
+                return Ok(SafeText.fromStream(s, start, start + 1), start + 1)
+            inA = s.openEls._tagCounts.get("a", 0) > 0
+            elementRes = autolinks.parseAutolinkElement(s, start, generateResults)
+            if isOk(elementRes):
+                if inA:
+                    _checkAutolinkNotInA(inA, "a markup autolink (<{...}>)", s, start)
+                return elementRes
+        return Ok(SafeText.fromStream(s, start, start + 1), start + 1)
+
+    if first1 == "&":
+        if inProd and not s.openEls._tagCounts.get("a", 0):
+            grammarRes = css.parseCSSProductionGrammar(s, start)
+            if isOk(grammarRes):
+                return grammarRes
+        return _parseCharRefNode(s, start)
+
+    if first1 == "'":
+        if cfg.css and not inOpaque:
+            if chars[start : start + 3] == "'''":
+                i = start + 3
+                while i < length and chars[i] == "'":
+                    i += 1
+                m.die(
+                    f"Saw {chars[start:i]}. This is probably a typo intended to be a double apostrophe, starting a CSS maybe autolink; if not, please escape some of the apostrophes.",
+                    lineNum=s.loc(start),
+                )
+                return Ok(RawText.fromStream(s, start, i), i)
+            if start + 1 < length and chars[start + 1] == "'" and (start == 0 or chars[start - 1] != "="):
+                # Temporary check to remove some error cases -
+                # some weird HTML cases with an empty attr can trigger,
+                maybeRes = css.parseCSSMaybe(s, start, generateResults, generateExperimentalNodes)
+                if isOk(maybeRes):
+                    return maybeRes
+                return Err(start)
+            inA = s.openEls._tagCounts.get("a", 0) > 0
+            propdescRes = css.parseCSSPropdesc(s, start)
+            if isOk(propdescRes):
+                if inA:
+                    _checkAutolinkNotInA(inA, "a CSS property autolink ('foo')", s, start)
+                return propdescRes
+        return Err(start)
+
+    if first1 == "[":
+        if not inOpaque:
+            nextCh = chars[start + 1] if start + 1 < length else ""
+            if nextCh == "=" and cfg.dfn:
+                inA = s.openEls._tagCounts.get("a", 0) > 0
+                dfnRes = autolinks.parseAutolinkDfn(s, start, generateResults)
+                if isOk(dfnRes):
+                    if inA:
+                        _checkAutolinkNotInA(inA, "a dfn autolink ([=...=])", s, start)
+                    return dfnRes
+            elif nextCh == "$" and cfg.dfn:
+                inA = s.openEls._tagCounts.get("a", 0) > 0
+                abstractRes = autolinks.parseAutolinkAbstract(s, start, generateResults)
+                if isOk(abstractRes):
+                    if inA:
+                        _checkAutolinkNotInA(inA, "an abstract-op autolink ([$...$])", s, start)
+                    return abstractRes
+            elif nextCh == ":" and cfg.header:
+                inA = s.openEls._tagCounts.get("a", 0) > 0
+                headerRes = autolinks.parseAutolinkHeader(s, start, generateResults)
+                if isOk(headerRes):
+                    if inA:
+                        _checkAutolinkNotInA(inA, "an http-header autolink ([:...:])", s, start)
+                    return headerRes
+            elif nextCh == "[" and cfg.biblio:
+                if not (s.openEls._tagCounts.get("a", 0) or s.openEls._tagCounts.get("dfn", 0)):
+                    # The WebIDL "private slot" syntax overlaps with biblio autolinks,
+                    # but biblios don't belong in links or dfns *anyway*. So I'll just
+                    # not parse biblios *at all* in those contexts, rather than throw
+                    # errors like the other autolinks.
+                    biblioRes = autolinks.parseAutolinkBiblioSection(s, start, generateResults)
+                    if isOk(biblioRes):
+                        return biblioRes
+            if cfg.markdownInline and (start == 0 or chars[start - 1] != "["):
+                linkRes = markdown.parseMarkdownLink(s, start, generateExperimentalNodes)
+                if isOk(linkRes):
+                    return linkRes
+        if (start == 0 or chars[start - 1] != "[") and macros.isMacroStart(s, start + 1):
+            macroRes = macros.parseMacroToNodes(s, start, nodesFromStream)
+            if isOk(macroRes):
+                return macroRes
+        return Err(start)
+
+    if first1 == "{":
+        if inProd and not s.openEls._tagCounts.get("a", 0):
+            grammarRes = css.parseCSSProductionGrammar(s, start)
+            if isOk(grammarRes):
+                return grammarRes
+        if not inOpaque:
+            nextCh = chars[start + 1] if start + 1 < length else ""
+            if nextCh == "{" and cfg.idl:
+                inA = s.openEls._tagCounts.get("a", 0) > 0
+                idlRes = autolinks.parseAutolinkIdl(s, start, generateResults)
+                if isOk(idlRes):
+                    if inA:
+                        _checkAutolinkNotInA(inA, "an IDL autolink ({{...}})", s, start)
+                    return idlRes
+            elif nextCh == "^" and cfg.cddl:
+                inA = s.openEls._tagCounts.get("a", 0) > 0
+                cddlRes = autolinks.parseAutolinkCddl(s, start, generateResults)
+                if isOk(cddlRes):
+                    if inA:
+                        _checkAutolinkNotInA(inA, "a CDDL autolink ({^...^})", s, start)
+                    return cddlRes
+        return Err(start)
+
+    if first1 == "|":
+        if inProd and not s.inTagContext("a"):
+            grammarRes = css.parseCSSProductionGrammar(s, start)
+            if isOk(grammarRes):
+                return grammarRes
+        if cfg.algorithm and not inOpaque:
+            varRes = autolinks.parseShorthandVariable(s, start)
+            if isOk(varRes):
+                return varRes
+        return Err(start)
+
+    if first1 == "*":
+        if inProd and not s.inTagContext("a"):
+            grammarRes = css.parseCSSProductionGrammar(s, start)
+            if isOk(grammarRes):
+                return grammarRes
+        if cfg.markdownInline and not inOpaque:
+            return markdown.parseEmphasisRun(s, start)
+        return Err(start)
+
+    if first1 in ("`", "~"):
+        el, i, _ = markdown.parseFencedCodeBlock(s, start, atLineStart=atLineStart)
+        if el is not None:
+            if blockType := html.isDatablock(el.startTag, s.loc(i)):
+                el.startTag.setAttr("bs-datablock-type", blockType)
+                return Ok(el, i)
+            if cfg.css and "prod" in el.startTag.getClasses():
+                bodyNodes = css.parseCSSProductionGrammarInText(s, s.nextLineStart(start), el.data)
+                return Ok([el.startTag, *bodyNodes, EndTag.fromStream(s, i, i, el.startTag)], i)
+            return Ok(el, i)
+        if first1 == "`" and cfg.markdownInline:
+            els, i, _ = markdown.parseCodeSpan(s, start)
+            if els is not None:
+                return Ok(els, i)
+        return Err(start)
 
     if first1 in ("-", "—"):
-        if (first1 == "-" and s.slice(start, start + 3) == "--\n") or (
-            first1 == "—" and s.slice(start, start + 2) == "—\n"
+        if (first1 == "-" and chars[start : start + 3] == "--\n") or (
+            first1 == "—" and chars[start : start + 2] == "—\n"
         ):
             match, i, _ = s.matchRe(start, emdashRe)
             if match is not None:
                 return Ok(RawText.fromStream(s, start, i, "—\u200b"), i)
         return Err(start)
 
-    if first1 == "&":
-        if inProd and not s.inTagContext("a"):
-            grammarRes = css.parseCSSProductionGrammar(s, start)
-            if isOk(grammarRes):
-                return grammarRes
-        return _parseCharRefNode(s, start)
-
-    if first1 == "<":
-        node, i, _ = parseAngleStart(s, start)
-        if node is not None:
-            return Ok(node, i)
-        # Only fall through for `<<` (CSS production) and `<{` (markup autolink);
-        # any other unrecognized `<` is escaped immediately as SafeText.
-        if s[start + 1] not in ("<", "{"):
-            return Ok(SafeText.fromStream(s, start, start + 1), start + 1)
-
-    first2 = s.slice(start, start + 2)
-    first3 = s.slice(start, start + 3)
-
-    inA = s.inTagContext("a")
-    inDfn = s.inTagContext("dfn")
-
-    el: ParserNode | None
-    if first1 in ("`", "~"):
-        el, i, _ = markdown.parseFencedCodeBlock(s, start, atLineStart=atLineStart)
-        if el is not None:
-            if blockType := html.isDatablock(el.startTag, s.loc(i)):
-                el.startTag.attrs["bs-datablock-type"] = escapeAttr(blockType)
-                return Ok(el, i)
-            if s.config.css and "prod" in el.startTag.classes:
-                bodyNodes = css.parseCSSProductionGrammarInText(s, s.nextLineStart(start), el.data)
-                return Ok([el.startTag, *bodyNodes, EndTag.fromStream(s, i, i, el.startTag)], i)
-            return Ok(el, i)
-    if s.config.markdownInline:
-        if first2 == r"\`":
-            node = RawText.fromStream(s, start, start + 2, "`")
-            return Ok(node, start + 2)
-        if first1 == "`":
-            els, i, _ = markdown.parseCodeSpan(s, start)
-            if els is not None:
-                return Ok(els, i)
-    if s.config.css and not inOpaque:
-        if first2 == r"\'":
+    if first1 == "\\":
+        first2 = chars[start : start + 2]
+        first3 = chars[start : start + 3]
+        if cfg.markdownInline and first2 == r"\`":
+            return Ok(RawText.fromStream(s, start, start + 2, "`"), start + 2)
+        if cfg.css and not inOpaque and first2 == r"\'":
             i = start + 2
-            while s[i] == "'":
+            while i < length and chars[i] == "'":
                 i += 1
-            node = RawText.fromStream(s, start, i, s.slice(start + 1, i))
-            return Ok(node, i)
-        elif first3 == "'''":
-            i = start + 3
-            while s[i] == "'":
-                i += 1
-            m.die(
-                f"Saw {s.slice(start, i)}. This is probably a typo intended to be a double apostrophe, starting a CSS maybe autolink; if not, please escape some of the apostrophes.",
-                lineNum=s.loc(start),
-            )
-            node = RawText.fromStream(s, start, i)
-            return Ok(node, i)
-        elif first2 == "''" and s[start - 1] != "=":
-            # Temporary check to remove some error cases -
-            # some weird HTML cases with an empty attr can trigger,
-            maybeRes = css.parseCSSMaybe(s, start, generateResults, generateExperimentalNodes)
-            if isOk(maybeRes):
-                return maybeRes
-        elif first1 == "'":
-            propdescRes = css.parseCSSPropdesc(s, start)
-            if isOk(propdescRes):
-                _checkAutolinkNotInA(inA, "a CSS property autolink ('foo')", s, start)
-                return propdescRes
-    if s.config.css:
-        if first3 == "\\<<":
-            node = SafeText.fromStream(s, start, start + 3, "<<")
-            return Ok(node, start + 3)
-        elif first2 == "<<":
-            if inA:
-                m.die(
-                    "Parsed a CSS production autolink (<<foo>>) inside of an <a> or another autolink. Either close the <a> properly, or escape the autolink.",
-                    lineNum=s.loc(start),
-                )
-                node = SafeText.fromStream(s, start, start + 2)
-                return Ok(node, start + 2)
-            prodRes = css.parseCSSProduction(s, start)
-            if isOk(prodRes):
-                return prodRes
-    if inProd and not inA and first1 in css.PROD_GRAMMAR_START_SET:
+            return Ok(RawText.fromStream(s, start, i, chars[start + 1 : i]), i)
+        if cfg.css and first3 == "\\<<":
+            return Ok(SafeText.fromStream(s, start, start + 3, "<<"), start + 3)
+        if not inOpaque:
+            if cfg.dfn and first3 in ("\\[=", "\\[$"):
+                return Ok(RawText.fromStream(s, start, start + 3, "[" + chars[start + 2]), start + 3)
+            if cfg.header and first3 == "\\[:":
+                return Ok(RawText.fromStream(s, start, start + 3, "[:"), start + 3)
+            if cfg.idl and first3 == "\\{{":
+                return Ok(RawText.fromStream(s, start, start + 3, "{{"), start + 3)
+            if cfg.cddl and first3 == "\\{^":
+                return Ok(RawText.fromStream(s, start, start + 3, "{^"), start + 3)
+            if cfg.markup and first3 == "\\<{":
+                return Ok(SafeText.fromStream(s, start, start + 3, "<{"), start + 3)
+            if cfg.algorithm and first2 == "\\|":
+                return Ok(RawText.fromStream(s, start, start + 2, "|"), start + 2)
+            if cfg.biblio and first3 == "\\[[":
+                return Ok(RawText.fromStream(s, start, start + 3, "[["), start + 3)
+            if cfg.markdownInline:
+                if first2 == "\\[":
+                    return Ok(RawText.fromStream(s, start, start + 2, "["), start + 2)
+                if first2 == "\\*":
+                    return Ok(RawText.fromStream(s, start, start + 2, "*"), start + 2)
+        if first2 == "\\[" and macros.isMacroStart(s, start + 2):
+            # an escaped macro, so handle it here
+            return Ok(RawText.fromStream(s, start, start + 2, "["), start + 2)
+        if cfg.markdownEscapes and not inOpaque and markdown.isMarkdownEscape(s, start):
+            return Ok(RawText.fromStream(s, start, start + 2, f"&#{ord(chars[start + 1])};"), start + 2)
+        return Err(start)
+
+    if inProd and not s.inTagContext("a") and first1 in css.PROD_GRAMMAR_START_SET:
         grammarRes = css.parseCSSProductionGrammar(s, start)
         if isOk(grammarRes):
             return grammarRes
-    if s.config.dfn and not inOpaque:
-        if first3 in ("\\[=", "\\[$"):
-            node = RawText.fromStream(s, start, start + 3, "[" + s[start + 2])
-            return Ok(node, start + 3)
-        if first2 == "[=":
-            dfnRes = autolinks.parseAutolinkDfn(s, start, generateResults)
-            if isOk(dfnRes):
-                _checkAutolinkNotInA(inA, "a dfn autolink ([=...=])", s, start)
-                return dfnRes
-        if first2 == "[$":
-            abstractRes = autolinks.parseAutolinkAbstract(s, start, generateResults)
-            if isOk(abstractRes):
-                _checkAutolinkNotInA(inA, "an abstract-op autolink ([$...$])", s, start)
-                return abstractRes
-    if s.config.header and not inOpaque:
-        if first3 == "\\[:":
-            node = RawText.fromStream(s, start, start + 3, "[:")
-            return Ok(node, start + 3)
-        if first2 == "[:":
-            headerRes = autolinks.parseAutolinkHeader(s, start, generateResults)
-            if isOk(headerRes):
-                _checkAutolinkNotInA(inA, "an http-header autolink ([:...:])", s, start)
-                return headerRes
-    if s.config.idl and not inOpaque:
-        if first3 == "\\{{":
-            node = RawText.fromStream(s, start, start + 3, "{{")
-            return Ok(node, start + 3)
-        if first2 == "{{":
-            idlRes = autolinks.parseAutolinkIdl(s, start, generateResults)
-            if isOk(idlRes):
-                _checkAutolinkNotInA(inA, "an IDL autolink ({{...}})", s, start)
-                return idlRes
-    if s.config.cddl and not inOpaque:
-        if first3 == "\\{^":
-            node = RawText.fromStream(s, start, start + 3, "{^")
-            return Ok(node, start + 3)
-        if first2 == "{^":
-            cddlRes = autolinks.parseAutolinkCddl(s, start, generateResults)
-            if isOk(cddlRes):
-                _checkAutolinkNotInA(inA, "a CDDL autolink ({^...^})", s, start)
-                return cddlRes
-    if s.config.markup and not inOpaque:
-        if first3 == "\\<{":
-            node = SafeText.fromStream(s, start, start + 3, "<{")
-            return Ok(node, start + 3)
-        if s.config.idl and first3 == "<{{":
-            # Catch things like `{{Promise}}<{{Foo}}>` from being parsed as element links
-            node = SafeText.fromStream(s, start, start + 1)
-            return Ok(node, start + 1)
-        if first2 == "<{":
-            elementRes = autolinks.parseAutolinkElement(s, start, generateResults)
-            if isOk(elementRes):
-                _checkAutolinkNotInA(inA, "a markup autolink (<{...}>)", s, start)
-                return elementRes
-    if s.config.algorithm and not inOpaque:
-        if first2 == "\\|":
-            node = RawText.fromStream(s, start, start + 2, "|")
-            return Ok(node, start + 2)
-        if first1 == "|":
-            varRes = autolinks.parseShorthandVariable(s, start)
-            if isOk(varRes):
-                return varRes
-    if s.config.biblio and not inOpaque:
-        if first3 == "\\[[":
-            node = RawText.fromStream(s, start, start + 3, "[[")
-            return Ok(node, start + 3)
-        if not (inA or inDfn) and first2 == "[[":
-            # The WebIDL "private slot" syntax overlaps with biblio autolinks,
-            # but biblios don't belong in links or dfns *anyway*. So I'll just
-            # not parse biblios *at all* in those contexts, rather than throw
-            # errors like the other autolinks.
-            biblioRes = autolinks.parseAutolinkBiblioSection(s, start, generateResults)
-            if isOk(biblioRes):
-                return biblioRes
-    if s.config.markdownInline and not inOpaque:
-        if first2 == "\\[":
-            node = RawText.fromStream(s, start, start + 2, "[")
-            return Ok(node, start + 2)
-        if first2 == "\\*":
-            node = RawText.fromStream(s, start, start + 2, "*")
-            return Ok(node, start + 2)
-        if first1 == "*":
-            return markdown.parseEmphasisRun(s, start)
-        if first1 == "[" and s[start - 1] != "[":
-            linkRes = markdown.parseMarkdownLink(s, start, generateExperimentalNodes)
-            if isOk(linkRes):
-                return linkRes
-    if first2 == "\\[" and macros.isMacroStart(s, start + 2):
-        # an escaped macro, so handle it here
-        node = RawText.fromStream(s, start, start + 2, "[")
-        return Ok(node, start + 2)
-    if first1 == "[" and s[start - 1] != "[" and macros.isMacroStart(s, start + 1):
-        macroRes = macros.parseMacroToNodes(s, start, nodesFromStream)
-        if isOk(macroRes):
-            return macroRes
-    if s.config.markdownEscapes and not inOpaque:
-        if first1 == "\\" and markdown.isMarkdownEscape(s, start):
-            node = RawText.fromStream(s, start, start + 2, f"&#{ord(s[start + 1])};")
-            return Ok(node, start + 2)
-
-    if first1 == "<":
-        # Wasn't a tag or a shortcut, so catch it at the end.
-        return Ok(SafeText.fromStream(s, start, start + 1), start + 1)
 
     return Err(start)
 
@@ -695,7 +1232,8 @@ def parseAngleStart(s: Stream, start: int) -> ResultT[ParserNode | list[ParserNo
     if s.metadataSpans and (metaEnd := s.metadataSpans.get(start)) is not None:
         return Ok(RawText.fromStream(s, start, metaEnd, ""), metaEnd)
     i = start + 1
-    if s[i] == "!":
+    nextCh = s.chars[i] if i < s.length else ""
+    if nextCh == "!":
         dtRes = html.parseDoctype(s, start)
         if isOk(dtRes):
             return dtRes
@@ -704,12 +1242,12 @@ def parseAngleStart(s: Stream, start: int) -> ResultT[ParserNode | list[ParserNo
             return commentRes
         return Err(start)
 
-    if s[i] == "?":
+    if nextCh == "?":
         # XML PI, definitely invalid.
         m.die("XML Processing Instructions are invalid in HTML.", lineNum=s.loc(start))
         return Err(start)
 
-    if s[i] == "/":
+    if nextCh == "/":
         endTag, i, _ = html.parseEndTag(s, start)
         if endTag is not None:
             if not s.config.rawHtml and endTag.tag == "l":
@@ -723,19 +1261,22 @@ def parseAngleStart(s: Stream, start: int) -> ResultT[ParserNode | list[ParserNo
     if startTag is not None:
         if isinstance(startTag, (SelfClosedTag, list)):
             return Ok(startTag, i)
+        tag = startTag.tag
         if s.config.rawHtml:
-            if startTag.tag in elements.RAW_ELEMENTS:
-                text, i, _ = html.parseRawElementToEnd(s, i, startTag.tag)
+            if tag in elements.RAW_ELEMENTS:
+                text, i, _ = html.parseRawElementToEnd(s, i, tag)
                 return Ok(RawElement.fromStream(s, start, i, startTag, text), i)
             return Ok(startTag, i)
-        if startTag.tag == "l":
+        if tag not in _SPECIAL_START_TAGS:
+            return Ok(startTag, i)
+        if tag == "l":
             nodes, i, _ = parseLToEnd(s, i, startTag)
             if nodes is not None:
                 return Ok(nodes, i)
             else:
-                startTag.tag = "span"
-                if "data-link-type" in startTag.attrs:
-                    startTag.attrs["bs-link-type"] = startTag.attrs.pop("data-link-type")
+                startTag.setTag("span")
+                if (linkType := startTag.popAttr("data-link-type")) is not None:
+                    startTag.setAttr("bs-link-type", linkType)
         if startTag.tag == "bs-macro" and not s.inOpaqueElement():
             return parseBsMacro(s, startTag, i)
         el: ParserNode | None
@@ -743,7 +1284,7 @@ def parseAngleStart(s: Stream, start: int) -> ResultT[ParserNode | list[ParserNo
             # Stash the HTML `<title>` text in an attribute so later pipeline stages can inspect it cleanly.
             text, endI, _ = html.parseTitleToEnd(s, i)
             if text is not None:
-                startTag.attrs["bs-title-contents"] = escapeAttr(text)
+                startTag.setAttr("bs-title-contents", text)
                 el = RawElement.fromStream(s, start, endI, startTag, "")
                 return Ok(el, endI)
             else:
@@ -772,16 +1313,16 @@ def parseAngleStart(s: Stream, start: int) -> ResultT[ParserNode | list[ParserNo
                 text, i, _ = html.parseDatablockPreToEnd(s, i)
                 if text is None:
                     return Err(start)
-                if "bs-macros" in startTag.attrs:
+                if startTag.hasAttr("bs-macros"):
                     text = macros.replaceMacrosInText(text, s.config.macros, s, start, context="<pre> contents")
-                startTag.attrs["bs-datablock-type"] = escapeAttr(blockType)
+                startTag.setAttr("bs-datablock-type", blockType)
                 el = SafeElement.fromStream(s, start, i, startTag, text)
                 return Ok(el, i)
             else:
                 return Ok(startTag, i)
         elif startTag.tag in ("script", "style"):
             text, i, _ = html.parseRawElementToEnd(s, i, startTag.tag)
-            if "bs-macros" in startTag.attrs:
+            if startTag.hasAttr("bs-macros"):
                 text = macros.replaceMacrosInText(
                     text,
                     s.config.macros,
@@ -790,21 +1331,21 @@ def parseAngleStart(s: Stream, start: int) -> ResultT[ParserNode | list[ParserNo
                     context=f"<{startTag.tag}> contents",
                 )
             if blockType := html.isDatablock(startTag, s.loc(i)):
-                startTag.attrs["bs-datablock-type"] = escapeAttr(blockType)
+                startTag.setAttr("bs-datablock-type", blockType)
             el = RawElement.fromStream(s, start, i, startTag, text)
             return Ok(el, i)
         elif startTag.tag == "xmp":
             # Rewrite deprecated `<xmp>` to `<pre bs-was-xmp>` with HTML-escaped body.
-            startTag.tag = "pre"
-            startTag.attrs["bs-was-xmp"] = ""
+            startTag.setTag("pre")
+            startTag.setAttr("bs-was-xmp", "")
             bodyStart = i
             text, i, _ = html.parseRawElementToEnd(s, i, "xmp")
-            hasMacros = "bs-macros" in startTag.attrs
+            hasMacros = startTag.hasAttr("bs-macros")
             if hasMacros:
                 text = macros.replaceMacrosInText(text, s.config.macros, s, start, context="<xmp> contents")
             if blockType := html.isDatablock(startTag, s.loc(i)):
-                startTag.attrs["bs-datablock-type"] = escapeAttr(blockType)
-            elif s.config.css and "prod" in startTag.classes:
+                startTag.setAttr("bs-datablock-type", blockType)
+            elif s.config.css and "prod" in startTag.getClasses():
                 bodyNodes = css.parseCSSProductionGrammarInText(s, bodyStart, text, exactOffsets=not hasMacros)
                 return Ok([startTag, *bodyNodes, EndTag.fromStream(s, i, i, startTag)], i)
             el = SafeElement.fromStream(s, start, i, startTag, text)
@@ -890,8 +1431,7 @@ def parseLToEnd(s: Stream, start: int, lTag: StartTag) -> ResultT[ParserNode | l
         return Err(start)
 
     # Transfer any <l> attributes to the autolink start tag
-    for k, v in lTag.attrs.items():
-        realStart.attrs[k] = v
+    lTag.transferAttrsTo(realStart)
 
     # Now just return the autolink, but with cursor set past the </l>
     return Ok(nodes, i)

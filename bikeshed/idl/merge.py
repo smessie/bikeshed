@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import collections
-import copy
 import dataclasses
 
 from .. import h, t
@@ -56,11 +55,11 @@ def _extractPostElements(tree: t.ElementT | list[t.NodeT]) -> tuple[str, list[_P
                 if parent is not None:
                     parent.children.append(postEl)
                 elements.append(postEl)
-                walk(h.childNodes(child), postEl)
+                walk(child.childNodes(), postEl)
                 postEl.end = currentOffset
 
     if h.isElement(tree):
-        walk(h.childNodes(tree), None)
+        walk(tree.childNodes(), None)
     else:
         walk(tree, None)
     return "".join(textPieces), elements
@@ -91,11 +90,11 @@ def _extractOrigElements(tree: t.ElementT | list[t.NodeT]) -> tuple[str, list[_O
                 if parent is not None:
                     parent.children.append(origEl)
                 elements.append(origEl)
-                walk(h.childNodes(child), origEl)
+                walk(child.childNodes(), origEl)
                 origEl.end = currentOffset
 
     if h.isElement(tree):
-        walk(h.childNodes(tree), None)
+        walk(tree.childNodes(), None)
     else:
         walk(tree, None)
     return "".join(textPieces), elements
@@ -186,16 +185,16 @@ def _replacePostWithOrig(orig: _OrigElement, post: _PostElement) -> None:
 
     post.remove = True
     # If it's a fully manual link, don't transfer any attributes
-    if orig.element.tag == "a" and h.hasAttr(orig.element, "href"):
+    if orig.element.tag == "a" and orig.element.hasAttr("href"):
         return
     # Otherwise, transfer the dfn or linking attributes from parser-created element,
     # overriding whatever was put in manually.
     for attrname in CANON_ATTRIBUTES:
-        if h.hasAttr(post.element, attrname):
+        if post.element.hasAttr(attrname):
             origAttr = _translateAttribute(orig.element, attrname)
             postValue = post.element.get(attrname)
             assert isinstance(postValue, str)
-            if h.hasAttr(orig.element, origAttr):
+            if orig.element.hasAttr(origAttr):
                 origValue = orig.element.get(origAttr)
                 if origValue != postValue:
                     m.die(
@@ -222,9 +221,7 @@ def _reconstructOrigElement(orig: _OrigElement, fullText: str) -> t.ElementT:
     """
     Reconstructs an original markup element and its valid child elements using text slices from fullText.
     """
-    newEl = copy.deepcopy(orig.element)
-    h.clearContents(newEl)
-    newEl.tail = None
+    newEl = orig.element.clone(deep=False)
 
     validChildren = [c for c in orig.children if c.valid]
     validChildren.sort(key=lambda c: (c.start, c.end))
@@ -239,7 +236,7 @@ def _reconstructOrigElement(orig: _OrigElement, fullText: str) -> t.ElementT:
     if orig.end > current:
         nodes.append(fullText[current : orig.end])
 
-    h.appendChild(newEl, *nodes, allowEmpty=True)
+    newEl.appendChild(*nodes, allowEmpty=True)
     return newEl
 
 
@@ -278,15 +275,13 @@ def _reconstructPostElement(
             nodes.append(fullText[current:itemStart])
         if itemType == "post":
             assert isinstance(item, _PostElement)
-            newEl = copy.deepcopy(item.element)
-            h.clearContents(newEl)
-            newEl.tail = None
+            newEl = item.element.clone(deep=False)
             childContent = _reconstructPostElement(item, fullText, allPostElements, origByPost)
             # Removed post elements leave themselves out and just drop in their contents.
             if item.remove:
                 nodes.extend(childContent)
             else:
-                h.appendChild(newEl, *childContent, allowEmpty=True)
+                newEl.appendChild(*childContent, allowEmpty=True)
                 nodes.append(newEl)
         else:
             assert isinstance(item, _OrigElement)

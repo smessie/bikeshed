@@ -1,12 +1,19 @@
 from __future__ import annotations
 
-import logging
 import time
-
-import requests
 
 from .. import h, t
 from .. import messages as m
+
+
+def __getattr__(name: str) -> t.Any:
+    if name == "requests":
+        import requests
+
+        globals()["requests"] = requests
+        return requests
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
 
 
 def brokenLinks(doc: t.SpecT) -> None:
@@ -17,12 +24,16 @@ def brokenLinks(doc: t.SpecT) -> None:
     if not doc.md.complainAbout["broken-links"]:
         return
 
+    import logging  # noqa: PLC0415
+
+    import requests
+
     timeout = doc.md.linkCheckerTimeout
 
     m.say("Checking links, this may take a while...")
     logging.captureWarnings(True)  # Silence the requests library :/
     startTime = time.time()
-    for el in h.findAll("a", doc):
+    for el in h.findByTag(doc, "a"):
         if time.time() - startTime > timeout.total:
             if not doc.testing:
                 # This is the only real non-determinism in the testsuite,

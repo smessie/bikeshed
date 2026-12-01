@@ -5,7 +5,7 @@ import dataclasses
 from dataclasses import dataclass, field
 
 from ... import t
-from .nodes import TagStack
+from .nodes import Comment, Doctype, EmphDelim, RawText, SafeText, TagStack
 from .result import Err, Ok, isOk
 
 if t.TYPE_CHECKING:
@@ -41,7 +41,7 @@ if t.TYPE_CHECKING:
             """Parse block-level Markdown and inline markup from `s`."""
 
 
-@dataclass
+@dataclass(slots=True)
 class ParseConfig:
     """Configuration flags and metadata controlling HTML, shorthand, macro, and Markdown parsing."""
 
@@ -129,12 +129,33 @@ DEFAULT_PARSE_CONFIG = ParseConfig()
 class Stream:
     """Character buffer with line/column mapping, parse configuration, and open-element tracking."""
 
+    __slots__ = (
+        "_colOffsets",
+        "_lineBreaks",
+        "_locCtxSuffix",
+        "_locLineEnd",
+        "_locLineIdx",
+        "_locLineStart",
+        "blockParser",
+        "chars",
+        "config",
+        "depth",
+        "length",
+        "metadataSpans",
+        "openEls",
+        "startLine",
+    )
+
     chars: str
     length: int
     # Indices of every "\n" in `chars`, used with bisect_left for O(log N) line/col lookup.
     _lineBreaks: list[int]
     # Optional per-line column shift (e.g. stripped blockquote prefixes) added to reported columns.
     _colOffsets: list[int] | None
+    _locLineIdx: int
+    _locLineStart: int
+    _locLineEnd: int
+    _locCtxSuffix: str
     startLine: int
     config: ParseConfig
     depth: int
@@ -169,6 +190,10 @@ class Stream:
         if colOffsets is not None:
             assert len(colOffsets) == len(lineBreaks) + 1
         self._colOffsets = colOffsets
+        self._locLineIdx = -1
+        self._locLineStart = 0
+        self._locLineEnd = -1
+        self._locCtxSuffix = "" if config.context is None else f" of {config.context}"
         self.startLine = startLine
         self.config = config
         self.depth = depth
@@ -231,12 +256,39 @@ class Stream:
     def lineIndex(self, index: int) -> int:
         """Return the zero-based line number containing `index` (newlines belong to the line they end)."""
         # bisect_left places a "\n" index on the line it terminates, while the char after "\n" starts the next line.
-        return bisect.bisect_left(self._lineBreaks, index)
+        if self._locLineStart <= index <= self._locLineEnd:
+            return self._locLineIdx
+        lineBreaks = self._lineBreaks
+        if 0 <= self._locLineEnd < index:
+            nxt = self._locLineIdx + 1
+            numBreaks = len(lineBreaks)
+            if nxt < numBreaks and index <= lineBreaks[nxt]:
+                self._locLineIdx = nxt
+                self._locLineStart = self._locLineEnd + 1
+                self._locLineEnd = lineBreaks[nxt]
+                return nxt
+            if nxt + 1 < numBreaks and index <= lineBreaks[nxt + 1]:
+                lineIndex = nxt + 1
+                self._locLineIdx = lineIndex
+                self._locLineStart = lineBreaks[nxt] + 1
+                self._locLineEnd = lineBreaks[lineIndex]
+                return lineIndex
+            lo = nxt + 2 if nxt + 1 < numBreaks else numBreaks
+            lineIndex = bisect.bisect_left(lineBreaks, index, lo)
+            self._locLineIdx = lineIndex
+            self._locLineStart = 0 if lineIndex == 0 else lineBreaks[lineIndex - 1] + 1
+            self._locLineEnd = lineBreaks[lineIndex] if lineIndex < numBreaks else self.length
+            return lineIndex
+        lineIndex = bisect.bisect_left(lineBreaks, index)
+        self._locLineIdx = lineIndex
+        self._locLineStart = 0 if lineIndex == 0 else lineBreaks[lineIndex - 1] + 1
+        self._locLineEnd = lineBreaks[lineIndex] if lineIndex < len(lineBreaks) else self.length
+        return lineIndex
 
     def line(self, index: int, lineIndex: int | None = None) -> int:
         """Return the 1-based source line number for `index`."""
         if lineIndex is None:
-            lineIndex = self.lineIndex(index)
+            lineIndex = self._locLineIdx if self._locLineStart <= index <= self._locLineEnd else self.lineIndex(index)
         return lineIndex + self.startLine
 
     def colOffset(self, lineIndex: int) -> int:
@@ -248,7 +300,7 @@ class Stream:
     def col(self, index: int, lineIndex: int | None = None) -> int:
         """Return the 1-based source column number for `index`, including any per-line column offset."""
         if lineIndex is None:
-            lineIndex = self.lineIndex(index)
+            lineIndex = self._locLineIdx if self._locLineStart <= index <= self._locLineEnd else self.lineIndex(index)
         if lineIndex == 0:
             col = index + 1
         else:
@@ -260,11 +312,12 @@ class Stream:
 
     def loc(self, index: int) -> str:
         """Format `index` as a human-readable `line:col` location (with context if set)."""
-        lineIndex = self.lineIndex(index)
-        rc = f"{self.line(index, lineIndex)}:{self.col(index, lineIndex)}"
-        if self.config.context is None:
-            return rc
-        return f"{rc} of {self.config.context}"
+        lineIndex = self._locLineIdx if self._locLineStart <= index <= self._locLineEnd else self.lineIndex(index)
+        lineNum = lineIndex + self.startLine
+        col = index - self._locLineStart + 1
+        if self._colOffsets is not None:
+            col += self._colOffsets[lineIndex]
+        return f"{lineNum}:{col}{self._locCtxSuffix}"
 
     def skipTo(self, start: int, text: str) -> ResultT[str]:
         """Advance to the next occurrence of `text`, returning the intervening substring or `Err`."""
@@ -346,12 +399,19 @@ class Stream:
 
     def observeNode(self, node: ParserNode) -> None:
         """Record a parsed `node` on the open-elements stack."""
+        nt = type(node)
+        if nt is RawText or nt is SafeText or nt is EmphDelim or nt is Comment or nt is Doctype:
+            return
         self.openEls.update(node)
 
     def observeNodes(self, nodes: list[ParserNode]) -> None:
         """Record each parsed node in `nodes` on the open-elements stack."""
+        update = self.openEls.update
         for node in nodes:
-            self.openEls.update(node)
+            nt = type(node)
+            if nt is RawText or nt is SafeText or nt is EmphDelim or nt is Comment or nt is Doctype:
+                continue
+            update(node)
 
     def observeShorthandOpen(self, startTag: StartTag, sigils: tuple[str, str]) -> None:
         """Push an open shorthand wrapper onto `openEls`."""
