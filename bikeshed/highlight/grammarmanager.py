@@ -18,6 +18,7 @@ LANGUAGE_ALIASES: dict[str, str] = {
     "batch": "bat",
     "be": "berry",
     "bison": "yacc",
+    "bs": "bikeshed",
     "c#": "csharp",
     "c++": "cpp",
     "cdc": "cadence",
@@ -132,7 +133,8 @@ class HighlightGrammarManager:
         self.scopes: dict[str, dict[str, t.Any]] = {}
         self._builtins: set[str] | None = None
 
-    def normalizeLanguage(self, lang: str | None) -> str | None:
+    @staticmethod
+    def normalizeLanguage(lang: str | None) -> str | None:
         if lang is None:
             return None
         lang = lang.strip().lower()

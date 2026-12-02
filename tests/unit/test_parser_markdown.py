@@ -146,6 +146,123 @@ class TestMarkdownHeadingsListsAndIndents(unittest.TestCase):
                 dl = next(el for el in body.elementChildren() if el.tag == "dl")
                 self.assertEqual(len([d for d in h.findByTag(dl, "dl") if d is not dl]), 1)
 
+    def test_atx_heading_ids_and_closing_hashes(self) -> None:
+        validSrc = textwrap.dedent(
+            """\
+            # No Closing Hashes {#no-close}
+            ## Matching No Id ##
+            ### No Space Closing### {#no-space}
+            ## C# {#csharp}
+            ## C#
+            ## <code>C</code># {#code-csharp}
+            ### <code>Foo</code>### {#code-match}
+            ## Escaped \\#\\# {#esc}
+            """,
+        )
+        body, console = _parseMd(validSrc)
+        self.assertEqual(console, "")
+        self.assertEqual(
+            [(el.tag, el.get("id"), el.textContent()) for el in h.findByTag(body, "h2", "h3", "h4", "h5", "h6")],
+            [
+                ("h2", "no-close", "No Closing Hashes"),
+                ("h3", None, "Matching No Id"),
+                ("h4", "no-space", "No Space Closing"),
+                ("h3", "csharp", "C#"),
+                ("h3", None, "C#"),
+                ("h3", "code-csharp", "C#"),
+                ("h4", "code-match", "Foo"),
+                ("h3", "esc", "Escaped ##"),
+            ],
+        )
+
+        mismatchedSrc = textwrap.dedent(
+            """\
+            ### Too Few ## {#few}
+            ## Too Many ###
+            ### <code>Inline</code> ## {#inline}
+            """,
+        )
+        buf = io.StringIO()
+        cfg = ParseConfig(markdownBlock=True, markdownInline=True, markdownEscapes=True)
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            nodes = initialDocumentParse(mismatchedSrc, cfg)
+            _, _, mismatchedBody = buildDocument(nodes)
+            fatalCount = m.state.categoryCounts["fatal"]
+        self.assertEqual(
+            [
+                (el.tag, el.get("id"), el.textContent())
+                for el in h.findByTag(mismatchedBody, "h2", "h3", "h4", "h5", "h6")
+            ],
+            [
+                ("h4", "few", "Too Few"),
+                ("h3", None, "Too Many"),
+                ("h4", "inline", "Inline"),
+            ],
+        )
+        self.assertEqual(fatalCount, 3)
+        self.assertEqual(
+            buf.getvalue().splitlines(),
+            [
+                "LINE 1: Markdown heading started with '###', but ended with '##'.",
+                "LINE 2: Markdown heading started with '##', but ended with '###'.",
+                "LINE 3: Markdown heading started with '###', but ended with '##'.",
+            ],
+        )
+
+    def test_admonition_paragraph_classes(self) -> None:
+        src = textwrap.dedent(
+            """\
+            Note: First note.
+
+            Note, second note.
+
+            Issue: Plain issue.
+
+            Issue(42): Remote issue.
+
+            Assert: Assertion text.
+
+            Advisement: Advisement text.
+            """,
+        )
+        # Default classes come directly from ParseConfig without placeholder classes.
+        body, console = _parseMd(src)
+        self.assertEqual(console, "")
+        ps = [el for el in body.elementChildren() if el.tag == "p"]
+        self.assertEqual(len(ps), 6)
+        self.assertEqual(ps[0].classes, {"note"})
+        self.assertEqual(ps[1].classes, {"note"})
+        self.assertEqual(ps[2].classes, {"issue"})
+        self.assertEqual(ps[3].classes, {"issue"})
+        self.assertEqual(ps[3].get("bs-remote-issue-id"), "42")
+        self.assertEqual(ps[4].classes, {"assertion"})
+        self.assertIsNone(ps[5].classes)
+        strong = ps[5].firstChildElement()
+        assert strong is not None
+        self.assertEqual(strong.tag, "strong")
+        self.assertEqual(strong.classes, {"advisement"})
+
+        # Custom classes from ParseConfig.
+        customCfg = ParseConfig(
+            markdownBlock=True,
+            markdownInline=True,
+            noteClass="custom-note",
+            issueClass="XXX",
+            assertionClass="custom-assert",
+            advisementClass="warn-adv",
+        )
+        _, _, customBody = buildDocument(initialDocumentParse(src, customCfg))
+        customPs = [el for el in customBody.elementChildren() if el.tag == "p"]
+        self.assertEqual(customPs[0].classes, {"custom-note"})
+        self.assertEqual(customPs[1].classes, {"custom-note"})
+        self.assertEqual(customPs[2].classes, {"XXX"})
+        self.assertEqual(customPs[3].classes, {"XXX"})
+        self.assertEqual(customPs[3].get("bs-remote-issue-id"), "42")
+        self.assertEqual(customPs[4].classes, {"custom-assert"})
+        customStrong = customPs[5].firstChildElement()
+        assert customStrong is not None
+        self.assertEqual(customStrong.classes, {"warn-adv"})
+
     def test_lists_inside_html_containers_do_not_overclaim(self) -> None:
         src = textwrap.dedent(
             """\
