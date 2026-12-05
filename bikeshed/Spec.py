@@ -164,7 +164,7 @@ class Spec:
         self.languages: dict[str, language.Language] = fetchLanguages(self.dataFile)
         self.doctypes: doctypes.DoctypeManager = fetchDoctypes(self.dataFile)
 
-        self.highlightGrammars: highlight.HighlightGrammarManager = highlight.HighlightGrammarManager(self)
+        self.highlightGrammars: highlight.HighlightGrammarManager = highlight.HighlightGrammarManager()
 
         self.extraJC = stylescript.JCManager()
         self.extraJC.addColors()
@@ -318,8 +318,7 @@ class Spec:
         # Build the document
         with self.timer.phase("assembleDocument: buildDocument"):
             self.document, self.head, self.body = h.buildDocument(self.nodes)
-            # Break StartTag<->EndTag cycles right after DOM construction so nodes free via refcounting.
-            _disposeNodes(self.nodes)
+            self.nodes.clear()
         if self.debugPrint == "boilerplate":
             print(h.printNodeTree(self.document))  # noqa: T201
         with self.timer.phase("assembleDocument: transformDataBlocks"):
@@ -349,11 +348,14 @@ class Spec:
             boilerplate.addFavicon(self)
             boilerplate.addSpecVersion(self)
             boilerplate.addStatusSection(self)
-            boilerplate.addCGHeader(self)
             if boilerplate.isCGRedesign(self):
+                # The header box and foot bring fill containers of their own
+                # (status blocks, spec-metadata, join links), so rebuild the
+                # index once before filling them.
+                boilerplate.addCGHeader(self)
+                boilerplate.addCGFoot(self)
                 self.fillContainers = boilerplate.locateFillContainers(self)
                 boilerplate.addCGStatusBlocks(self)
-                boilerplate.addCGFoot(self)
             boilerplate.addLogo(self)
             boilerplate.addCopyright(self)
             boilerplate.addSpecMetadataSection(self)
@@ -426,6 +428,7 @@ class Spec:
             highlight.addSyntaxHighlighting(self)
         with self.timer.phase("processDocument: boilerplate & references"):
             boilerplate.addBikeshedBoilerplate(self)
+            boilerplate.unwrapReplaceContainers(self)
             boilerplate.addDarkmodeIndicators(self)
             fingerprinting.addTrackingVector(self)
             links.fixIntraDocumentReferences(self)
@@ -472,15 +475,9 @@ class Spec:
         refsMgr = getattr(self, "refs", None)
         if refsMgr is not None:
             refsMgr.close()
-        grammars = getattr(self, "highlightGrammars", None)
-        if grammars is not None:
-            # Break the `Spec <-> HighlightGrammarManager` reference cycle.
-            grammars.doc = None
-        nodes = getattr(self, "nodes", None)
-        if nodes:
-            _disposeNodes(nodes)
         self._widl = None
         for attr in (
+            "nodes",
             "pendingIdlBlocks",
             "pendingParsedIdlBlocks",
             "normativeIdlBlocks",
@@ -660,18 +657,6 @@ def defaultOutputFilename(inputFilename: str) -> str:
         return inputFilename[0:-9] + ".html"
     else:
         return "-"
-
-
-def _disposeNodes(nodes: list[h.ParserNode]) -> None:
-    """Break `StartTag <-> EndTag` cycles so parsed nodes are reclaimed immediately by refcounting."""
-    startTagCls = h.StartTag
-    endTagCls = h.EndTag
-    for node in nodes:
-        if isinstance(node, startTagCls):
-            node.endTag = None
-        elif isinstance(node, endTagCls):
-            node.startTag = None
-    nodes.clear()
 
 
 def findImplicitInputFile() -> str | None:

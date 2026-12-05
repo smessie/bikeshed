@@ -330,8 +330,7 @@ def parseInlineNodes(
                         endNode = EndTag.fromParts(s, i, nextI, tag)
                         if (
                             tags
-                            and tags[-1].startTag.tag == tag
-                            and type(tags[-1]) is TagStackEntry
+                            and tags[-1].matchesEndTag(endNode)
                             # Safe to fast-pop when `tag` cannot trigger auto-closing: either not an
                             # auto-close end tag, or only closes `<p>` when no `<p>` is open.
                             and (tag not in autoCloseEndTags or (tag not in autoCloseEndRules and not openEls._pCount))
@@ -513,7 +512,6 @@ def parseInlineNodes(
                     varTxt = _stripIndentAfterNewlines(varTxt, indent, minIndent)
                 varNode = RawText.fromParts(s, i + 1, nextI - 1, varTxt)
                 endNode = EndTag.fromParts(s, nextI - 1, nextI, "var", st)
-                st.endTag = endNode
                 if heldLast:
                     assert lastNode is not None
                     nodes.append(lastNode)
@@ -801,13 +799,10 @@ def nodesFromStream(s: Stream, start: int) -> t.Generator[ParserNode, None, None
     yield from nodes
 
 
-def closeOpenElements(s: Stream, start: int | None, context: str | StartTag | t.ElementT | None) -> list[EndTag]:
+def closeOpenElements(s: Stream, context: str | StartTag | t.ElementT | None = None) -> list[EndTag]:
     """Close any elements still open on `s.openEls` at EOF (silently for a trailing `<p>`, logging an error otherwise)."""
     nodes = []
-    if start is None:
-        i = len(s)
-    else:
-        i = start
+    i = len(s)
     stopper: StartTag | None = None
     if context is None:
         containerLoc = "document"

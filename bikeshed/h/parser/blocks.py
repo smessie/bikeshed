@@ -17,7 +17,6 @@ from .indents import (
     findLineEnd,
     lineLoc,
     nextLinePos,
-    prefixCountAt,
     scanLineIndent,
     skipHws,
 )
@@ -179,17 +178,23 @@ def stripWsNodes(nodes: list[ParserNode]) -> list[ParserNode]:
         return nodes
     res = list(nodes)
     if firstNeedsStrip:
-        while res and type(res[0]) is RawText:
-            trimmed = res[0].text.lstrip()
-            if not trimmed:
-                res.pop(0)
-            else:
-                if trimmed != res[0].text:
-                    res[0] = RawText(s=res[0].s, start=res[0].start, end=res[0].end, text=trimmed)
-                break
+        lstripNodes(res)
     if lastNeedsStrip:
         rstripNodes(res)
     return res
+
+
+def lstripNodes(nodes: list[ParserNode]) -> None:
+    """Strip leading whitespace in-place from the start of `nodes`."""
+    # pylint: disable=unidiomatic-typecheck  # Exact concrete-node checks avoid isinstance() overhead on the hot path.
+    while nodes and type(nodes[0]) is RawText:
+        trimmed = nodes[0].text.lstrip()
+        if not trimmed:
+            nodes.pop(0)
+        else:
+            if trimmed != nodes[0].text:
+                nodes[0] = RawText(s=nodes[0].s, start=nodes[0].start, end=nodes[0].end, text=trimmed)
+            break
 
 
 def rstripNodes(nodes: list[ParserNode]) -> None:
@@ -317,7 +322,7 @@ def peekSetextUnderline(
     j = start
     while j < length:
         jEnd = findLineEnd(s, j)
-        cStart = skipHws(chars, j, jEnd)
+        cStart, absIndent = scanLineIndent(chars, j, jEnd, s.config.indent)
         if cStart == jEnd:
             return None
         ch = chars[cStart]
@@ -328,7 +333,6 @@ def peekSetextUnderline(
             return None
         if ch not in ("=", "-"):
             return None
-        absIndent = 0 if cStart == j else prefixCountAt(s, j, s.config.indent)
         if shouldStopForList(s, j, jEnd, absIndent, stopAt):
             return None
         if absIndent < minIndent:
@@ -850,16 +854,14 @@ def parseBlockquote(
         depth=s.depth,
     )
     s.openEls.pushBlockParent("blockquote")
-    try:
-        innerNodes, _ = parseBlocks(
-            subStream,
-            0,
-            state,
-            minTagDepth=len(s.openEls.tags),
-            checkIndents=False,
-        )
-    finally:
-        s.openEls.popBlockParent()
+    innerNodes, _ = parseBlocks(
+        subStream,
+        0,
+        state,
+        minTagDepth=len(s.openEls.tags),
+        checkIndents=False,
+    )
+    s.openEls.popBlockParent()
     return [
         makeStartTag("blockquote", lineNum),
         *innerNodes,
@@ -907,19 +909,17 @@ def parseBlockBsMacro(
         # resolves locally without leaking across macro boundaries or clobbering the outer flag.
         prevHasEmph = resolved.stream.openEls.hasEmphDelim
         resolved.stream.openEls.hasEmphDelim = False
-        try:
-            expandedNodes, _ = parseBlocks(
-                resolved.stream,
-                0,
-                state,
-                minTagDepth=minTagDepth,
-                inheritedPrevNodes=prevNodes,
-                checkIndents=checkIndents and resolved.kind == "fallback",
-            )
-            if resolved.stream.config.markdownInline and resolved.stream.openEls.hasEmphDelim and expandedNodes:
-                expandedNodes = markdown.resolveEmphasis(expandedNodes, state.blockElements)
-        finally:
-            resolved.stream.openEls.hasEmphDelim = prevHasEmph
+        expandedNodes, _ = parseBlocks(
+            resolved.stream,
+            0,
+            state,
+            minTagDepth=minTagDepth,
+            inheritedPrevNodes=prevNodes,
+            checkIndents=checkIndents and resolved.kind == "fallback",
+        )
+        if resolved.stream.config.markdownInline and resolved.stream.openEls.hasEmphDelim and expandedNodes:
+            expandedNodes = markdown.resolveEmphasis(expandedNodes, state.blockElements)
+        resolved.stream.openEls.hasEmphDelim = prevHasEmph
         if resolved.kind == "macro" and state.onMacroNodes is not None and expandedNodes:
             state.onMacroNodes(expandedNodes, True)
 
@@ -1031,18 +1031,16 @@ def _parseInlineBlockLine(
         )
     if willWrapLine:
         openEls.pushBlockParent("p", tagDepth=preLineTagDepth)
-    try:
-        lineNodes, nextI = parseInlineNodes(
-            s,
-            bodyStart,
-            stopAtNewline=True,
-            minIndent=minIndent,
-            onMacroNodes=state.onMacroNodes,
-            atLineStart=wasFirstLineTrimmed,
-        )
-    finally:
-        if willWrapLine:
-            openEls.popBlockParent()
+    lineNodes, nextI = parseInlineNodes(
+        s,
+        bodyStart,
+        stopAtNewline=True,
+        minIndent=minIndent,
+        onMacroNodes=state.onMacroNodes,
+        atLineStart=wasFirstLineTrimmed,
+    )
+    if willWrapLine:
+        openEls.popBlockParent()
 
     # Fast path: printable ASCII (`"!" <= ch <= "~"`) is guaranteed non-whitespace without calling `.isspace()`,
     # so a leading non-whitespace RawText is guaranteed non-blank, non-comment, and inline-start.
@@ -1126,22 +1124,20 @@ def _parseInlineBlockLine(
             openEls.verifyDirectParent("p", lineLoc(s, lineNum), parentContext=preLineParentContext)
         if hasContainer:
             openEls.pushBlockParent("p", tagDepth=preLineTagDepth)
-        try:
-            paraNodes, afterParaI, pending = parseParagraph(
-                s,
-                lineNum,
-                stripWsNodes(lineNodes),
-                initialRelIndent=relIndent,
-                startAfterLine1=nextI,
-                state=state,
-                minIndent=minIndent,
-                stopAt=stopAt,
-                stopAtTagDepth=stopAtTagDepth,
-                checkIndents=checkIndents,
-            )
-        finally:
-            if hasContainer:
-                openEls.popBlockParent()
+        paraNodes, afterParaI, pending = parseParagraph(
+            s,
+            lineNum,
+            stripWsNodes(lineNodes),
+            initialRelIndent=relIndent,
+            startAfterLine1=nextI,
+            state=state,
+            minIndent=minIndent,
+            stopAt=stopAt,
+            stopAtTagDepth=stopAtTagDepth,
+            checkIndents=checkIndents,
+        )
+        if hasContainer:
+            openEls.popBlockParent()
         nodes.extend(paraNodes)
         return afterParaI, False, pending
 
@@ -1301,16 +1297,14 @@ def parseBlocks(
                 openEls.autoCloseStartAt(s, headingTag, lineStart)
                 openEls.verifyDirectParent(headingTag, lineLoc(s, headingLineNum))
                 openEls.pushBlockParent(headingTag)
-                try:
-                    headingContent, i = parseInlineNodes(
-                        s,
-                        rawMatch.end(),
-                        stopAtNewline=True,
-                        minIndent=minIndent,
-                        onMacroNodes=onMacroNodes,
-                    )
-                finally:
-                    openEls.popBlockParent()
+                headingContent, i = parseInlineNodes(
+                    s,
+                    rawMatch.end(),
+                    stopAtNewline=True,
+                    minIndent=minIndent,
+                    onMacroNodes=onMacroNodes,
+                )
+                openEls.popBlockParent()
                 nodes.extend(
                     buildSingleLineHeading(
                         headingLineNum,

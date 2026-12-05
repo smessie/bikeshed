@@ -194,7 +194,7 @@ def parseCSSProduction(s: Stream, start: int) -> ResultT[ParserNode | list[Parse
 
 
 def parseRangeComponent(s: Stream, i: int, val: str) -> RangeBound | None:
-    """Parse one bound of a CSS range notation (`[min, max]`), returning `RangeBound(formatted, value)` or `None`."""
+    """Parse one bound of a CSS range notation (`[min, max]`)"""
     sign = ""
     signVal = 1
     num: float | int
@@ -361,11 +361,12 @@ def parseMaybeValue(
             f"Shorthand ''{rawText}'' gives type as '{linkType}', but only “maybe” sub-types are allowed: {config.englishFromList(config.maybeTypes)}.",
             lineNum=s.loc(start),
         )
+        cssStart = StartTag.fromElement(Element.newEmpty("css"), s, start, textStart)
         return Ok(
             [
-                StartTag.fromElement(Element.newEmpty("css"), s, start, textStart),
+                cssStart,
                 SafeText.fromStream(s, textStart, textEnd, valueName),
-                EndTag.fromStream(s, textEnd, nodeEnd, "css"),
+                EndTag.fromStream(s, textEnd, nodeEnd, cssStart),
             ],
             nodeEnd,
         )

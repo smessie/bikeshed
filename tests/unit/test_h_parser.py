@@ -3,11 +3,22 @@ from __future__ import annotations
 import io
 import unittest
 
+from bikeshed import config
 from bikeshed import messages as m
-from bikeshed.h.parser.indents import IndentChecker, consumeIndentAt, prefixCountAt, scanLineIndent
+from bikeshed.h.parser.html import _NON_SHORTCUT_ATTRS, ATTR_SHORTCUTS, canonicalizeShortcuts
+from bikeshed.h.parser.indents import IndentChecker, consumeIndentAt, scanLineIndent
 from bikeshed.h.parser.main import initialDocumentParse, parseText, parseTitle, strFromNodes
 from bikeshed.h.parser.metadata import extractMetadata
-from bikeshed.h.parser.nodes import EndTag, RawText, SafeText, StartTag, TagStack, TagStackEntry, escapeAttr, sortAttrs
+from bikeshed.h.parser.nodes import (
+    EndTag,
+    RawText,
+    SafeText,
+    StartTag,
+    TagStack,
+    TagStackEntry,
+    buildElementFromRawAttrs,
+    sortAttrs,
+)
 from bikeshed.h.parser.parser import _INLINE_MODE_TABLE, _getInlineMode, parseInlineNodes
 from bikeshed.h.parser.stream import ParseConfig, Stream
 from bikeshed.h.parser.treebuilder import buildDocument
@@ -64,15 +75,16 @@ class TestStreamAndTagStack(unittest.TestCase):
         self.assertEqual(str(SafeText(text="a < b & c")), "a &#60; b &#38; c")
 
         # sortAttrs orders bs-line-number first, class last, others alphabetical
-        tag = StartTag(
-            tag="div",
-            attrs={
-                "z": escapeAttr("1"),
-                "a": escapeAttr("2"),
-                "bs-line-number": escapeAttr("7"),
-                "class": escapeAttr("b a"),
-            },
-            classes={"b", "a"},
+        tag = StartTag.fromElement(
+            buildElementFromRawAttrs(
+                "div",
+                {
+                    "z": "1",
+                    "a": "2",
+                    "bs-line-number": "7",
+                    "class": "b a",
+                },
+            ),
         )
         self.assertEqual(
             list(sortAttrs(tag)),
@@ -84,7 +96,9 @@ class TestStreamAndTagStack(unittest.TestCase):
         self.assertFalse(stack.inOpaqueElement())
         self.assertFalse(stack.inProdElement())
 
-        stack.pushEntry(TagStackEntry(StartTag(tag="pre", classes={"prod"}), stack.opaqueTags))
+        preTag = StartTag(tag="pre")
+        preTag.addClass("prod")
+        stack.pushEntry(TagStackEntry(preTag, stack.opaqueTags))
         self.assertTrue(stack.inOpaqueElement())
         self.assertTrue(stack.inProdElement())
         stack.popEntry()
@@ -100,6 +114,79 @@ class TestStreamAndTagStack(unittest.TestCase):
             stack.verifyDirectParent("li", "2:1")
         self.assertIn("direct child of a <ul>", buf.getvalue())
         self.assertNotIn("<li>", buf.getvalue())
+
+    def test_tagStack_pairId_scoping_barrier(self) -> None:
+        s = Stream("<div><a><span></div></a>", config=ParseConfig())
+        stack = TagStack()
+
+        divStart = StartTag(s=s, start=0, end=5, tag="div")
+        aStart = StartTag(s=s, start=5, end=8, tag="a")
+        spanStart = StartTag(s=s, start=8, end=14, tag="span")
+        aEnd = EndTag.fromStream(s, 20, 24, aStart)
+        strayDivEnd = EndTag.fromParts(s, 14, 20, "div")
+
+        self.assertEqual(divStart.pairId, 0)
+        self.assertEqual(strayDivEnd.pairId, 0)
+        self.assertGreater(aStart.pairId, 0)
+        self.assertEqual(aStart.pairId, aEnd.pairId)
+
+        stack.update(divStart)
+        stack.update(aStart)
+        stack.update(spanStart)
+
+        # Stray </div> inside paired <a> closes the unpaired inner <span>, then stops at paired <a>.
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
+            stack.update(strayDivEnd)
+        self.assertIn("unclosed elements remaining", buf.getvalue())
+        self.assertEqual([e.startTag.tag for e in stack.tags], ["div", "a"])
+
+        # The matching paired </a> closes <a> cleanly, leaving outer <div> open.
+        stack.update(aEnd)
+        self.assertEqual([e.startTag.tag for e in stack.tags], ["div"])
+
+        # Stray same-tag unpaired </a> cannot pop a paired <a> directly or via virtualCloseUntil().
+        pairedA2 = StartTag(s=s, start=5, end=8, tag="a")
+        pairedA2End = EndTag.fromStream(s, 20, 24, pairedA2)
+        strayAEnd = EndTag.fromParts(s, 14, 18, "a")
+        stack.update(pairedA2)
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
+            stack.update(strayAEnd)
+        self.assertIn("no open element corresponding", buf.getvalue())
+        self.assertEqual([e.startTag.tag for e in stack.tags], ["div", "a"])
+        stack.update(pairedA2End)
+        self.assertEqual([e.startTag.tag for e in stack.tags], ["div"])
+
+        # Same-tag stray </a> inside a shorthand opener must not pop the shorthand entry.
+        outerA = StartTag(s=s, start=0, end=3, tag="a")
+        shorthandA = StartTag(s=s, start=5, end=8, tag="a")
+        stack.update(outerA)
+        stack.updateShorthandOpen(shorthandA, ("[=", "=]"))
+        stack.update(StartTag(s=s, start=8, end=14, tag="span"))
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
+            stack.update(strayAEnd)
+            closed = list(stack.updateShorthandClose(s, 20, shorthandA, ("[=", "=]")))
+        self.assertNotIn("PROGRAMMING ERROR", buf.getvalue())
+        self.assertEqual(closed, [])
+        self.assertEqual([e.startTag.tag for e in stack.tags], ["div", "a"])
+        stack.popEntry()
+
+        # Synthetic block containers (e.g. mixed HTML/Markdown <ul>) block both outer and same-tag virtual closes.
+        outerUl = StartTag(s=s, start=0, end=4, tag="ul")
+        synthUl = StartTag(s=s, start=5, end=9, tag="ul")
+        stack.update(outerUl)
+        synthEntry = stack.pushSynthetic(synthUl)
+        stack.update(StartTag(s=s, start=9, end=13, tag="li"))
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
+            stack.update(EndTag.fromParts(s, 14, 20, "div"))
+            stack.update(EndTag.fromParts(s, 14, 19, "ul"))
+        self.assertIn("unclosed elements remaining", buf.getvalue())
+        self.assertIs(stack.tags[-1], synthEntry)
+        stack.popSynthetic(synthEntry)
+        self.assertEqual([e.startTag.tag for e in stack.tags], ["div", "ul"])
 
 
 class TestMetadataExtractionAndIndents(unittest.TestCase):
@@ -140,7 +227,7 @@ Shortname: real-spec
 
     def test_indent_helpers_and_checker(self) -> None:
         s = Stream("    \tfoo\n\t  bar\n", config=ParseConfig())
-        self.assertEqual(prefixCountAt(s, 0, indent=4), 2)
+        self.assertEqual(scanLineIndent(s.chars, 0, len(s.chars), indent=4), (5, 2))
         self.assertEqual(consumeIndentAt(s, 0, indent=4, numIndents=2), 5)
         self.assertIsNone(consumeIndentAt(s, 0, indent=4, numIndents=3))
 
@@ -287,23 +374,20 @@ class TestInlineAndBlockParsing(unittest.TestCase):
             nodes, _ = parseInlineNodes(s, 0, stopAtNewline=True)
             self.assertEqual("".join(str(n) for n in nodes), expected, src)
 
-        # Verify scanLineIndent matches prefixCountAt across pure-space, pure-tab, and mixed lines.
+        # Verify scanLineIndent across pure-space, pure-tab, and mixed lines.
         samples = [
-            "plain",
-            "    one",
-            "      one-plus-two",
-            "\t\ttwo-tabs",
-            "\t    tab-then-four",
-            "  \tshort-space-then-tab",
-            "    \t\tfour-then-two-tabs",
-            "\t  \ttab-space-tab",
-            "   ",
+            ("plain", 0, 0),
+            ("    one", 4, 1),
+            ("      one-plus-two", 6, 1),
+            ("\t\ttwo-tabs", 2, 2),
+            ("\t    tab-then-four", 5, 2),
+            ("  \tshort-space-then-tab", 3, 0),
+            ("    \t\tfour-then-two-tabs", 6, 3),
+            ("\t  \ttab-space-tab", 4, 1),
+            ("   ", 3, 0),
         ]
-        for line in samples:
-            s = Stream(line, config=cfg)
-            cStart, count = scanLineIndent(line, 0, len(line), 4)
-            self.assertEqual(count, prefixCountAt(s, 0, 4), line)
-            self.assertEqual(cStart, len(line) - len(line.lstrip(" \t")), line)
+        for line, expectedCStart, expectedCount in samples:
+            self.assertEqual(scanLineIndent(line, 0, len(line), 4), (expectedCStart, expectedCount), line)
 
         # Verify IndentChecker.checkLine flags wrong indent char and tab-after-space without false positives.
         checker = IndentChecker(indentChar=" ", opaqueTags=frozenset({"pre"}))
@@ -336,6 +420,46 @@ class TestInlineAndBlockParsing(unittest.TestCase):
         sEmph = Stream("hello *world*", config=ParseConfig(markdownInline=True))
         parseInlineNodes(sEmph, 0, stopAtNewline=True)
         self.assertTrue(sEmph.openEls.hasEmphDelim)
+
+    def test_canonicalizeShortcuts_invariants_and_ordering(self) -> None:
+        # Invariant: `_NON_SHORTCUT_ATTRS` fast path must stay disjoint from all shortcut/contextual attrs.
+        contextualAttrs = frozenset({"for", "lt", "data-lt", "link-type", "data-link-type", "type"})
+        self.assertTrue(_NON_SHORTCUT_ATTRS.isdisjoint(ATTR_SHORTCUTS))
+        self.assertTrue(_NON_SHORTCUT_ATTRS.isdisjoint(config.dfnTypes))
+        self.assertTrue(_NON_SHORTCUT_ATTRS.isdisjoint(config.linkTypes))
+        self.assertTrue(_NON_SHORTCUT_ATTRS.isdisjoint(contextualAttrs))
+
+        # Ordering: `ATTR_SHORTCUTS` renames and `dfnTypes` expansion must precede contextual `for` checks.
+        s = Stream("", config=ParseConfig())
+        cases: list[tuple[str, dict[str, str], dict[str, str]]] = [
+            # `ignore` -> `bs-ignore` prevents `for` from becoming `data-dfn-for` on `<dfn>`.
+            ("dfn", {"ignore": "", "for": "foo"}, {"bs-ignore": "", "for": "foo"}),
+            ("dfn", {"for": "foo"}, {"data-dfn-for": "foo"}),
+            # Boolean dfn type or `dfn-type` shortcut sets `data-dfn-type` so heading `for` becomes `data-dfn-for`.
+            ("h2", {"dfn": "", "for": "foo"}, {"data-dfn-type": "dfn", "data-dfn-for": "foo"}),
+            ("h2", {"dfn-type": "property", "for": "foo"}, {"data-dfn-type": "property", "data-dfn-for": "foo"}),
+            ("h2", {"for": "foo"}, {"for": "foo"}),
+            # `attribute-info` / `dict-member-info` -> `bs-*-info` so `<span>` `for` becomes `bs-for`.
+            ("span", {"attribute-info": "", "for": "Foo/bar"}, {"bs-attribute-info": "", "bs-for": "Foo/bar"}),
+            ("span", {"dict-member-info": "", "for": "Foo/bar"}, {"bs-dict-member-info": "", "bs-for": "Foo/bar"}),
+            ("span", {"for": "Foo/bar"}, {"for": "Foo/bar"}),
+        ]
+        for tag, rawAttrs, expected in cases:
+            with self.subTest(tag=tag, rawAttrs=rawAttrs):
+                attrs = dict(rawAttrs)
+                canonicalizeShortcuts(tag, attrs, s, 0)
+                self.assertEqual(attrs, expected)
+
+    def test_l_element_merges_classes_with_autolink(self) -> None:
+        src = '<l class="extra another"><<length>></l> <l class="extra">\'color\'</l> <l class="extra" data-x="1">[=bar=]</l>'
+        nodes = initialDocumentParse(src, ParseConfig())
+        _, _, body = buildDocument(nodes)
+        links = list(body.iterElements("a"))
+        self.assertEqual(len(links), 3)
+        self.assertEqual(links[0].classes, {"production", "extra", "another"})
+        self.assertEqual(links[1].classes, {"property", "extra"})
+        self.assertEqual(links[2].classes, {"extra"})
+        self.assertEqual(links[2].get("data-x"), "1")
 
 
 if __name__ == "__main__":
