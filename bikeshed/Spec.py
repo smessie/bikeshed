@@ -9,7 +9,7 @@ import os
 import sys
 import time
 import urllib.parse
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from datetime import datetime
 
 from . import (
@@ -21,11 +21,10 @@ from . import (
     caniuse,
     cleanup,
     conditional,
-    constants,
+    config,
     datablocks,
     dfns,
     doctypes,
-    extensions,
     fingerprinting,
     h,
     headings,
@@ -41,18 +40,60 @@ from . import (
     retrieve,
     stylescript,
     t,
+    translate,
     wpt,
 )
 from . import messages as m
 
 if t.TYPE_CHECKING:
+    import argparse
     import types
 
     from .idl.main import PendingIdlBlock, PendingParsedIdlBlock
-    from .idl.parser import IDLParser
+    from .idl.queries import IDLParser
 
 
 _DEFAULT_INFORMATIVE_CLASSES: frozenset[str] = frozenset(("note", "example", "non-normative", "informative"))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class BuildOptions:
+    """Per-build runtime options controlling filesystem writes and include sandboxing."""
+
+    dryRun: bool = False
+    chroot: bool = True
+    useConfig: bool = True
+
+    @classmethod
+    def fromCliOptions(cls, options: argparse.Namespace) -> BuildOptions:
+        return cls(
+            dryRun=getattr(options, "dryRun", False),
+            chroot=not getattr(options, "allowNonlocalFiles", False),
+            useConfig=not getattr(options, "noConfig", False),
+        )
+
+
+@dataclasses.dataclass(slots=True)
+class IdlCddlState:
+    """Pass-handoff state for WebIDL and CDDL markup/processing on a `Spec`."""
+
+    widl: IDLParser | None = None
+    pendingIdlBlocks: list[PendingIdlBlock] = dataclasses.field(default_factory=list)
+    pendingParsedIdlBlocks: list[PendingParsedIdlBlock] = dataclasses.field(default_factory=list)
+    normativeIdlBlocks: list[t.ElementT] = dataclasses.field(default_factory=list)
+    preResolvedRefs: dict[t.ElementT, refs.Ref] = dataclasses.field(default_factory=dict)
+    pendingCddlEls: list[t.ElementT] = dataclasses.field(default_factory=list)
+
+    def clearIdl(self) -> None:
+        self.pendingIdlBlocks.clear()
+        self.pendingParsedIdlBlocks.clear()
+        self.normativeIdlBlocks.clear()
+        self.preResolvedRefs.clear()
+
+    def clear(self) -> None:
+        self.widl = None
+        self.clearIdl()
+        self.pendingCddlEls.clear()
 
 
 @dataclasses.dataclass
@@ -96,13 +137,15 @@ class Spec:
         fileRequester: retrieve.DataFileRequester | None = None,
         testing: bool = False,
         timer: PhaseTimer | None = None,
+        buildOptions: BuildOptions | None = None,
     ) -> None:
         self.timer: PhaseTimer = timer or PhaseTimer(enabled=False)
         self.valid: bool = False
         self.lineNumbers: bool = lineNumbers
+        self.buildOptions: BuildOptions = buildOptions or BuildOptions()
         if lineNumbers:
             # line-numbers are too hacky, so force this to be a dry run
-            constants.dryRun = True
+            self.buildOptions = dataclasses.replace(self.buildOptions, dryRun=True)
         self.inputSource: InputSource.InputSource
         if inputSource is not None:
             self.inputSource = inputSource
@@ -115,12 +158,13 @@ class Spec:
                     "No input file specified, and no *.bs or *.src.html files found in current directory.\nPlease specify an input file, or use - to pipe from STDIN.",
                 )
                 return
-            self.inputSource = InputSource.inputFromName(inputFilename, chroot=constants.chroot)
+            self.inputSource = InputSource.inputFromName(inputFilename, chroot=self.buildOptions.chroot)
         self.transitiveDependencies: set[InputSource.InputSource] = set()
         self.debug: bool = debug
         self.debugPrint: str | None = debugPrint
         self.token: str | None = token
         self.testing: bool = testing
+        self.useConfig: bool = self.buildOptions.useConfig and not self.testing
         self.dataFile: retrieve.DataFileRequester
         if fileRequester is None:
             self.dataFile = retrieve.defaultRequester
@@ -137,34 +181,32 @@ class Spec:
         self.externalRefsUsed: refs.ExternalRefsManager = refs.ExternalRefsManager()
 
         self.md: metadata.MetadataManager
-        self.mdBaseline: metadata.MetadataManager | None = metadata.MetadataManager()
-        self.mdDocument: metadata.MetadataManager | None = None
-        self.mdCommandLine: metadata.MetadataManager | None = metadata.MetadataManager()
-        self.mdDefaults: metadata.MetadataManager | None = None
-        self.mdOverridingDefaults: metadata.MetadataManager | None = None
+        self.mdBaseline: metadata.MetadataLayer | None = metadata.MetadataLayer()
+        self.mdDocument: metadata.MetadataLayer | None = None
+        self.mdCommandLine: metadata.MetadataLayer | None = metadata.MetadataLayer()
+        self.mdDefaults: metadata.MetadataLayer | None = None
+        self.mdOverridingDefaults: metadata.MetadataLayer | None = None
         self.metadataSpans: dict[int, int] | None = None
         self.indentInfo: metadata.IndentInfo | None = None
 
         self.typeExpansions: dict[str, str | None] = {}
 
-        self.cachedLinksFromHref: OrderedDict[str, list[t.ElementT]] = OrderedDict()
+        self.cachedLinksFromHref: dict[str, list[t.ElementT]] = {}
         self.cachedLinkSectionNames: dict[t.ElementT, str | None] | None = None
         self.informativeClassSet: frozenset[str] = _DEFAULT_INFORMATIVE_CLASSES
 
         defaultMacro: t.Callable[[], str] = lambda: "???"
         self.macros: t.DefaultDict[str, str] = defaultdict(defaultMacro)
+        self.nodeMacros: dict[str, list[h.ParserNode]] = {}
 
-        self._widl: IDLParser | None = None
-        self.pendingIdlBlocks: list[PendingIdlBlock] = []
-        self.pendingParsedIdlBlocks: list[PendingParsedIdlBlock] = []
-        self.normativeIdlBlocks: list[t.ElementT] = []
-        self.preResolvedRefs: dict[t.ElementT, refs.Ref] = {}
-        self.pendingCddlEls: list[t.ElementT] = []
+        self.idlCddl: IdlCddlState = IdlCddlState()
 
         self.languages: dict[str, language.Language] = fetchLanguages(self.dataFile)
-        self.doctypes: doctypes.DoctypeManager = fetchDoctypes(self.dataFile)
+        self.doctypes: doctypes.DoctypeManager = fetchDoctypes(self.dataFile, useConfig=self.useConfig)
 
-        self.highlightGrammars: highlight.HighlightGrammarManager = highlight.HighlightGrammarManager()
+        self.highlightGrammars: highlight.HighlightGrammarManager = highlight.HighlightGrammarManager(
+            useConfig=self.useConfig,
+        )
 
         self.extraJC = stylescript.JCManager()
         self.extraJC.addColors()
@@ -187,6 +229,16 @@ class Spec:
 
         return True
 
+    def applyTestMetadata(self) -> None:
+        """Apply the deterministic baseline and CLI metadata overrides used by the golden test suite."""
+        assert self.mdBaseline is not None
+        assert self.mdCommandLine is not None
+        self.mdBaseline.addData("Boilerplate", "omit feedback-header, omit generator, omit document-revision")
+        self.mdBaseline.addData("Repository", "test/test")
+        self.mdBaseline.addData("Date", "1970-01-01")
+        if "inlineGithubIssues" not in self.mdCommandLine.values:
+            self.mdCommandLine.addData("Inline GitHub Issues", "no")
+
     def initMetadata(self, inputContent: InputSource.InputContent) -> None:
         # mdDefault is already set up
         # and cli() inited the mdCommandLine
@@ -200,7 +252,7 @@ class Spec:
         # (unless the caller explicitly overrode `Date` on the command line).
         if (
             self.testing
-            and (self.mdCommandLine is None or "Date" not in self.mdCommandLine.manuallySetKeys)
+            and (self.mdCommandLine is None or "date" not in self.mdCommandLine.values)
             and self.mdDocument.allData.get("Date")
             and self.mdDocument.allData["Date"][-1] == "now"
         ):
@@ -208,7 +260,7 @@ class Spec:
 
         # Combine the data so far, and compute the doctype
         # (the other md sources need the doctype in order to be found)
-        self.md = metadata.join(self.mdBaseline, self.mdDocument, self.mdCommandLine)
+        self.md = metadata.resolve(self.mdBaseline, self.mdDocument, self.mdCommandLine)
         rawDoctype = (self.md.rawOrg, self.md.rawGroup, self.md.rawStatus)
         self.doctype = self.doctypes.getDoctype(self.md.rawOrg, self.md.rawGroup, self.md.rawStatus)
 
@@ -216,14 +268,15 @@ class Spec:
             data=retrieve.retrieveBoilerplateFile(self, "defaults"),
             source="defaults",
         )
-        self.md = metadata.join(self.mdBaseline, self.mdDefaults, self.mdDocument, self.mdCommandLine)
+        self.md = metadata.resolve(self.mdBaseline, self.mdDefaults, self.mdDocument, self.mdCommandLine)
         if rawDoctype != (self.md.rawOrg, self.md.rawGroup, self.md.rawStatus):
             # recompute doctype
             self.doctype = self.doctypes.getDoctype(self.md.rawOrg, self.md.rawGroup, self.md.rawStatus)
 
         # Using all of that, load up the text macros so I can sub them into the computed-metadata file.
-        self.md.fillTextMacros(self.macros, doc=self)
-        jsonEscapedMacros = {k: json.dumps(v)[1:-1] for k, v in self.macros.items()}
+        with translate.usingLanguage(self.md.language):
+            self.md.fillTextMacros(self.macros, doc=self, nodeMacros=self.nodeMacros, parseHtmlMacros=False)
+        jsonEscapedMacros = {k: json.dumps(v, ensure_ascii=False)[1:-1] for k, v in self.macros.items()}
 
         computedMdText = h.replaceMacrosTextly(
             retrieve.retrieveBoilerplateFile(self, "computed-metadata"),
@@ -232,17 +285,18 @@ class Spec:
         )
         self.mdOverridingDefaults = metadata.fromJson(data=computedMdText, source="computed-metadata")
         # And create the final, complete md combo
-        self.md = metadata.join(
+        self.md = metadata.resolve(
             self.mdBaseline,
             self.mdDefaults,
             self.mdOverridingDefaults,
             self.mdDocument,
             self.mdCommandLine,
         )
-        # Finally, compute the "implicit" things.
-        self.md.computeImplicitMetadata(doc=self)
-        # And compute macros again, in case the preceding steps changed them.
-        self.md.fillTextMacros(self.macros, doc=self)
+        # Finally, compute the "implicit" things and re-expand macros under the resolved language.
+        with translate.usingLanguage(self.md.language):
+            self.md.computeImplicitMetadata(doc=self)
+            # And compute macros again (parsing HTML-bearing metadata fields once into `nodeMacros`).
+            self.md.fillTextMacros(self.macros, doc=self, nodeMacros=self.nodeMacros, parseHtmlMacros=True)
 
         self.md.validate(doc=self)
         self.informativeClassSet = _DEFAULT_INFORMATIVE_CLASSES | frozenset(self.md.informativeClasses)
@@ -257,18 +311,18 @@ class Spec:
     @property
     def hasWidl(self) -> bool:
         """Return True if the WebIDL parser has been instantiated for this spec (without triggering lazy import)."""
-        return self._widl is not None
+        return self.idlCddl.widl is not None
 
     @property
     def widl(self) -> IDLParser:
-        """Lazily create the spec's `IDLParser` so non-WebIDL specs avoid importing `bikeshed.idl.parser`."""
-        if self._widl is None:
-            self._widl = idl.getParser()
-        return self._widl
+        """Lazily create the spec's `IDLParser` so non-WebIDL specs avoid importing `bikeshed.idl.queries`/`parser`."""
+        if self.idlCddl.widl is None:
+            self.idlCddl.widl = idl.getParser()
+        return self.idlCddl.widl
 
     @widl.setter
     def widl(self, val: IDLParser) -> None:
-        self._widl = val
+        self.idlCddl.widl = val
 
     def preprocess(self) -> Spec:
         self.transitiveDependencies.clear()
@@ -280,12 +334,16 @@ class Spec:
         with self.timer.phase("assembleDocument: initMetadata & recordDependencies"):
             self.initMetadata(self.inputContent)
             self.recordDependencies(self.inputSource)
+        with translate.usingLanguage(self.md.language):
+            return self._assembleDocumentBody()
+
+    def _assembleDocumentBody(self) -> Spec:
 
         indentChecker: h.IndentChecker | None = None
         if "mixed-indents" in self.md.complainAbout and self.indentInfo and self.indentInfo.char:
             indentChecker = h.IndentChecker(
                 indentChar=self.indentInfo.char,
-                opaqueTags=h.DEFAULT_OPAQUE_ELEMENTS | frozenset(self.md.opaqueElements),
+                opaqueTags=frozenset(self.md.opaqueElements),
             )
 
         with self.timer.phase("assembleDocument: initialDocumentParse"):
@@ -302,9 +360,6 @@ class Spec:
 
         if indentChecker is not None:
             indentChecker.emit()
-
-        with self.timer.phase("assembleDocument: loadExtensions"):
-            extensions.load(self)
 
         # Initialize things
         with self.timer.phase("assembleDocument: initializeRefs"):
@@ -336,6 +391,10 @@ class Spec:
         return self
 
     def processDocument(self) -> Spec:
+        with translate.usingLanguage(self.md.language):
+            return self._processDocumentBody()
+
+    def _processDocumentBody(self) -> Spec:
         # Fill in and clean up a bunch of data
         with self.timer.phase("processDocument: boilerplate setup"):
             conditional.processConditionals(self)
@@ -376,7 +435,7 @@ class Spec:
             admonitions.processIssuesAndExamples(self)
         with self.timer.phase("processDocument: IDL & CDDL markup"):
             idl.markupIDL(self)
-            self.pendingCddlEls.clear()
+            self.idlCddl.pendingCddlEls.clear()
             if h.findByClass(self, "cddl", ordered=False):
                 from . import cddl
 
@@ -390,7 +449,7 @@ class Spec:
         with self.timer.phase("processDocument: dfns"):
             dfns.processDfns(self)
             idl.processIDL(self)
-            if self.pendingCddlEls:
+            if self.idlCddl.pendingCddlEls:
                 from . import cddl
 
                 cddl.processCDDL(self)
@@ -475,14 +534,12 @@ class Spec:
         refsMgr = getattr(self, "refs", None)
         if refsMgr is not None:
             refsMgr.close()
-        self._widl = None
+        idlCddl = getattr(self, "idlCddl", None)
+        if idlCddl is not None:
+            idlCddl.clear()
         for attr in (
             "nodes",
-            "pendingIdlBlocks",
-            "pendingParsedIdlBlocks",
-            "normativeIdlBlocks",
-            "preResolvedRefs",
-            "pendingCddlEls",
+            "nodeMacros",
             "cachedLinksFromHref",
             "cachedLinkSectionNames",
             "fillContainers",
@@ -496,7 +553,7 @@ class Spec:
         with self.timer.phase("serialize (HTML)"):
             try:
                 rendered = h.Serializer(self.md.opaqueElements, self.md.blockElements).serialize(self.document)
-            except Exception as e:
+            except ValueError as e:
                 m.die(str(e))
                 return None
             return rendered
@@ -519,7 +576,7 @@ class Spec:
         self.printResultMessage()
         outputFilename = self.fixMissingOutputFilename(outputFilename)
         rendered = self.serialize()
-        if rendered and not constants.dryRun:
+        if rendered and not self.buildOptions.dryRun:
             with self.timer.phase("write output file"):
                 try:
                     if outputFilename == "-":
@@ -527,7 +584,7 @@ class Spec:
                     else:
                         with open(outputFilename, "w", encoding="utf-8", newline=newline) as f:
                             f.write(rendered)
-                except Exception as e:
+                except OSError as e:
                     m.die(f"Something prevented me from saving the output document to {outputFilename}:\n{e}")
 
     def printResultMessage(self) -> None:
@@ -605,13 +662,14 @@ class Spec:
                     time.sleep(1)
             except KeyboardInterrupt:
                 m.say("Exiting~")
-                if server:
-                    server.shutdown()
-                    thread.join()
                 m.printCloser()
-                sys.exit(0)
-        except Exception as e:
+                return
+        except OSError as e:
             m.die(f"Something went wrong while watching the file:\n{e}")
+        finally:
+            if server:
+                server.shutdown()
+                thread.join()
 
     def printTargets(self) -> None:
         exportMsg = "Exported terms:\n"
@@ -711,16 +769,30 @@ def fetchLanguages(dataFile: retrieve.DataFileRequester) -> dict[str, language.L
     }
 
 
-def fetchDoctypes(dataFile: retrieve.DataFileRequester) -> doctypes.DoctypeManager:
+def fetchDoctypes(dataFile: retrieve.DataFileRequester, *, useConfig: bool = False) -> doctypes.DoctypeManager:
     # Walk the requester fallback chain to pair each `doctypes.kdl` with its sibling `doctypes.json`
     # cache at the same requester tier, avoiding mixing a live KDL file with a readonly JSON cache.
+    mgr: doctypes.DoctypeManager | None = None
     requester: retrieve.DataFileRequester | None = dataFile
     while requester is not None:
         kdlPath = requester.path("boilerplate", "doctypes.kdl")
         if os.path.isfile(kdlPath):
-            return doctypes.DoctypeManager.fromKdlFile(kdlPath, cachePath=requester.path("doctypes.json"))
+            mgr = doctypes.DoctypeManager.fromKdlFile(kdlPath, cachePath=requester.path("doctypes.json"))
+            break
         requester = requester.fallback
-    return doctypes.DoctypeManager.fromKdlStr(dataFile.fetch("boilerplate", "doctypes.kdl", str=True))
+    if mgr is None:
+        mgr = doctypes.DoctypeManager.fromKdlStr(dataFile.fetch("boilerplate", "doctypes.kdl", str=True))
+    if useConfig:
+        userDoctypesPath = config.configPath("boilerplate", "doctypes.kdl")
+        if os.path.isfile(userDoctypesPath):
+            import kdl as kdlMod
+
+            try:
+                with open(userDoctypesPath, encoding="utf-8") as fh:
+                    mgr.merge(doctypes.DoctypeManager.fromKdlStr(fh.read()))
+            except (OSError, kdlMod.errors.ParseError) as err:
+                m.die(f"Error loading config doctypes from '{userDoctypesPath}': {err}")
+    return mgr
 
 
 def addDomintroStyles(doc: Spec) -> None:
@@ -744,8 +816,13 @@ def prepTR(doc: t.SpecT) -> None:
     # Ensure that all W3C links are https.
     for el in h.findByTag(doc, "a"):
         upgradeToHttpsDomain(el)
-    # Loaded from .include files
-    extensions.BSPrepTR(doc)  # type: ignore # pylint: disable=no-member
+    # Rewrite <link href> targets for files relocated into the TR bundle via `Publish File`.
+    linkRewrites = {src: dest for src, dest in doc.md.publishFiles if src != dest}
+    if linkRewrites:
+        for el in h.findByTag(doc, "link"):
+            href = el.get("href")
+            if href in linkRewrites:
+                el.set("href", linkRewrites[href])
 
 
 def upgradeToHttpsDomain(el: t.ElementT) -> None:

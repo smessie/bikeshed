@@ -3,8 +3,11 @@ from __future__ import annotations
 import dataclasses
 import io
 import json
+import ntpath
 import os
+import posixpath
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,12 +17,14 @@ from unittest import mock
 
 from result import Err, Ok
 
-from bikeshed import bsresult, conditional, config, doctypes, h, repository, retrieve, t
+from bikeshed import bsresult, conditional, config, doctypes, h, metadata, repository, retrieve, t
 from bikeshed import messages as m
 from bikeshed.config.BoolSet import BoolSet
 from bikeshed.h.dom import E
-from bikeshed.h.tree import DocumentIndex, Element
+from bikeshed.h.index import DocumentIndex
+from bikeshed.h.tree import Element
 from bikeshed.stringEnum import StringEnum
+from tests.unit.dom_selectors import find
 
 
 class TestBoolSet(unittest.TestCase):
@@ -274,7 +279,7 @@ class TestConditionals(unittest.TestCase):
             doctype: doctypes.Doctype
             macros: dict[str, str]
 
-        doc = _Doc(document=root, doctype=dt, macros={"mymacro": "yes"})
+        doc = _Doc(document=root, doctype=dt, macros={"MYMACRO": "yes"})
         buf = io.StringIO()
         with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
             conditional.processConditionals(doc)  # type: ignore[arg-type]
@@ -302,7 +307,7 @@ class TestConditionals(unittest.TestCase):
         )
         # No <if-wrapper> elements remain in the tree, and conditional bs-* attrs are stripped
         self.assertEqual(h.findByTag(body, "if-wrapper"), [])
-        kept = h.find("#keep-bare", body)
+        kept = find("#keep-bare", body)
         assert kept is not None
         self.assertFalse(kept.hasAttr("bs-include-if"))
         # Missing attributes on <if-wrapper> logged an error
@@ -311,33 +316,78 @@ class TestConditionals(unittest.TestCase):
 
 class TestLazyImportsAndManifestHeader(unittest.TestCase):
     def test_manifest_header_fast_path_and_fallback(self) -> None:
-        from bikeshed.update.manifest import Manifest  # noqa: PLC0415
+        from bikeshed.update.manifest import CURRENT_VERSION, Manifest, ManifestHeader  # noqa: PLC0415
 
         with tempfile.TemporaryDirectory() as tmpdir:
             intPath = os.path.join(tmpdir, "int.txt")
             with open(intPath, "w", encoding="utf-8") as fh:
-                fh.write('manifest updated=(date-time)"2026-11-30T01:40:22.451755+00:00" version=2 {\n')
+                fh.write(
+                    f'manifest updated=(date-time)"2026-11-30T01:40:22.451755+00:00" version={CURRENT_VERSION} {{\n',
+                )
                 fh.write('\tfile hash="abc" path=foo.json\n}\n')
-            mInt = Manifest.headerFromFile(intPath)
+            mInt = ManifestHeader.fromFile(intPath)
             assert mInt is not None
-            self.assertEqual(mInt.version, 2)
+            self.assertIsInstance(mInt, ManifestHeader)
+            self.assertEqual(mInt.version, CURRENT_VERSION)
             self.assertEqual(mInt.dt, datetime(2026, 11, 30, 1, 40, 22, 451755, tzinfo=timezone.utc))
 
             floatPath = os.path.join(tmpdir, "float.txt")
             with open(floatPath, "w", encoding="utf-8") as fh:
-                fh.write('manifest updated=(date-time)"2026-06-09T21:26:36.177360+00:00" version=1.0 {\n}\n')
-            mFloat = Manifest.headerFromFile(floatPath)
+                fh.write(
+                    f'manifest updated=(date-time)"2026-06-09T21:26:36.177360+00:00" version={CURRENT_VERSION}.0 {{\n}}\n',
+                )
+            mFloat = ManifestHeader.fromFile(floatPath)
             assert mFloat is not None
-            self.assertEqual(mFloat.version, 1)
+            self.assertEqual(mFloat.version, CURRENT_VERSION)
+            self.assertIs(type(mFloat.version), int)
 
             reorderedPath = os.path.join(tmpdir, "reordered.txt")
             with open(reorderedPath, "w", encoding="utf-8") as fh:
-                fh.write('manifest version=3 updated=(date-time)"2026-06-09T21:26:36+00:00" {\n')
+                fh.write(
+                    f'manifest version={CURRENT_VERSION} updated=(date-time)"2026-06-09T21:26:36+00:00" {{\n',
+                )
                 fh.write('\tfile hash="abc" path=foo.json\n}\n')
-            mReordered = Manifest.headerFromFile(reorderedPath)
+            mReordered = ManifestHeader.fromFile(reorderedPath)
             assert mReordered is not None
-            self.assertEqual(mReordered.version, 3)
-            self.assertEqual(mReordered.entries, {"foo.json": "abc"})
+            self.assertEqual(mReordered.version, CURRENT_VERSION)
+            self.assertEqual(mReordered.dt, datetime(2026, 6, 9, 21, 26, 36, tzinfo=timezone.utc))
+
+            fallbackPath = os.path.join(tmpdir, "fallback.txt")
+            with open(fallbackPath, "w", encoding="utf-8") as fh:
+                fh.write("// leading KDL comment forces full parser fallback\n")
+                fh.write(
+                    f'manifest version={CURRENT_VERSION}.0 updated=(date-time)"2026-06-09T21:26:36+00:00" {{\n',
+                )
+                fh.write('\tfile hash="abc" path=foo.json\n}\n')
+            mFallback = ManifestHeader.fromFile(fallbackPath)
+            assert mFallback is not None
+            self.assertIsInstance(mFallback, ManifestHeader)
+            self.assertEqual(mFallback.version, CURRENT_VERSION)
+            self.assertIs(type(mFallback.version), int)
+            self.assertEqual(mFallback.dt, datetime(2026, 6, 9, 21, 26, 36, tzinfo=timezone.utc))
+
+            # Version is extracted and checked first: a higher-than-expected version bails
+            # immediately without looking for `updated` or falling back to KDL.
+            futureVer = CURRENT_VERSION + 1
+            futureFastPath = os.path.join(tmpdir, "future_fast.txt")
+            with open(futureFastPath, "w", encoding="utf-8") as fh:
+                fh.write(f'manifest version={futureVer} new-schema="v2" {{\n}}\n')
+            buf = io.StringIO()
+            with (
+                m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"),
+                mock.patch.object(Manifest, "fromString", side_effect=AssertionError("should not fall back")),
+            ):
+                self.assertIsNone(ManifestHeader.fromFile(futureFastPath))
+            self.assertIn(f"Manifest version {futureVer}", buf.getvalue())
+
+            # Full KDL path also checks version before reading `updated` or file entries.
+            futureKdlPath = os.path.join(tmpdir, "future_kdl.txt")
+            with open(futureKdlPath, "w", encoding="utf-8") as fh:
+                fh.write(f'// comment\nmanifest version={futureVer} new-schema="v2" {{\n}}\n')
+            buf2 = io.StringIO()
+            with m.newMessageState(fh=buf2, printMode="plain", dieOn="nothing"):
+                self.assertIsNone(ManifestHeader.fromFile(futureKdlPath))
+            self.assertIn(f"Manifest version {futureVer}", buf2.getvalue())
 
     def test_cli_and_spec_imports_stay_lazy(self) -> None:
         # Subprocess ensures a clean sys.modules without earlier test imports.
@@ -347,9 +397,9 @@ import bikeshed
 import bikeshed.cli
 
 cli_forbidden = {
-    "requests", "aiohttp", "aiofiles", "kdl", "PIL", "pygments",
+    "requests", "aiohttp", "aiofiles", "kdl", "PIL",
     "cddlparser", "isodate", "tenacity", "alive_progress",
-    "attr", "bikeshed.Spec", "bikeshed.test", "bikeshed.idl.parser",
+    "attr", "bikeshed.Spec", "bikeshed.test", "bikeshed.idl.parser", "bikeshed.idl.queries",
 }
 leaked_cli = sorted(m for m in cli_forbidden if m in sys.modules)
 assert not leaked_cli, f"CLI leaked eager imports: {leaked_cli}"
@@ -360,9 +410,9 @@ assert SpecFromSubmod is SpecFromPkg, "bikeshed.Spec should resolve to the Spec 
 assert bikeshed.Spec is SpecFromPkg
 
 spec_forbidden = {
-    "requests", "aiohttp", "aiofiles", "kdl", "PIL", "pygments",
+    "requests", "aiohttp", "aiofiles", "kdl", "PIL",
     "cddlparser", "isodate", "tenacity", "alive_progress",
-    "attr", "bikeshed.update.updateManifest", "bikeshed.test", "bikeshed.idl.parser",
+    "attr", "bikeshed.update.updateManifest", "bikeshed.test", "bikeshed.idl.parser", "bikeshed.idl.queries",
 }
 leaked_spec = sorted(m for m in spec_forbidden if m in sys.modules)
 assert not leaked_spec, f"Spec leaked eager imports: {leaked_spec}"
@@ -397,7 +447,7 @@ assert "kdl" not in sys.modules, "fetchDoctypes should use cached doctypes.json 
             kdlV1 = """
 status "LS" "Living Standard"
 org "W3C" {
-    group "CSSWG" priv-sec=true type="wg" {
+    group "CSSWG" priv-sec=#true type="wg" {
         requires "ED"
     }
     status "ED" "Editor's Draft" {
@@ -412,8 +462,8 @@ org "W3C" {
             mgr1 = fetchDoctypes(req)
             self.assertTrue(os.path.isfile(cachePath))
             self.assertIn("LS", mgr1.genericStatuses)
-            self.assertIs(mgr1.genericStatuses["LS"].org, doctypes.NIL_ORG)
-            self.assertIs(mgr1.orgs["W3C"].groups["CSSWG"].org, mgr1.orgs["W3C"])
+            self.assertIsNone(mgr1.genericStatuses["LS"].orgName)
+            self.assertEqual(mgr1.orgs["W3C"].groups["CSSWG"].orgName, "W3C")
             self.assertEqual(mgr1.orgs["W3C"].groups["CSSWG"].type, "wg")
 
             # Second load must use the JSON cache without invoking KDL parsing
@@ -457,6 +507,41 @@ org "W3C" {
         roReq = retrieve.DataFileRequester(fileType="readonly")
         roKdl = roReq.fetch("boilerplate", "doctypes.kdl", str=True)
         self.assertEqual(fetchDoctypes(roReq).toJsonDict(), doctypes.DoctypeManager.fromKdlStr(roKdl).toJsonDict())
+
+    def test_repo_kdl_files_are_strict_kdl2_and_doctypes_tolerates_kdl1(self) -> None:
+        import kdl  # noqa: PLC0415
+
+        from bikeshed.fonts.fonts import Font  # noqa: PLC0415
+
+        repoRoot = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        strictKdl2 = kdl.ParseConfig(version=2)
+        for relPath in (
+            "bikeshed/fonts/smallblocks.bsfont",
+            "bikeshed/fonts/bigblocks.bsfont",
+            "bikeshed/spec-data/readonly/boilerplate/doctypes.kdl",
+            "bikeshed/spec-data/readonly/manifest.txt",
+            "tests/metadata.kdl",
+        ):
+            fullPath = os.path.join(repoRoot, relPath)
+            with open(fullPath, encoding="utf-8") as fh:
+                doc = kdl.parse(fh.read(), strictKdl2)
+            self.assertGreater(len(doc.nodes), 0, relPath)
+
+        for fontName in ("smallblocks.bsfont", "bigblocks.bsfont"):
+            font = Font.fromPath(config.scriptPath("fonts", fontName))
+            self.assertEqual(font.md.height, 7)
+            for ch in ("A", "z", "#", "&", "~", '"', "\\", " "):
+                self.assertIn(ch, font.glyphs)
+            rendered = font.write('Hi #&~"\\')
+            self.assertEqual(len(rendered), font.md.height)
+
+        # DoctypeManager.fromKdlStr() tolerantly parses KDL1 files from older external data.
+        legacyMgr = doctypes.DoctypeManager.fromKdlStr(
+            'org "W3C" {\n    group "W3T" type=null priv-sec=false\n    group "CSSWG" priv-sec=true\n}\n',
+        )
+        self.assertIsNone(legacyMgr.orgs["W3C"].groups["W3T"].type)
+        self.assertFalse(legacyMgr.orgs["W3C"].groups["W3T"].privSec)
+        self.assertTrue(legacyMgr.orgs["W3C"].groups["CSSWG"].privSec)
 
 
 class TestVcsHelpers(unittest.TestCase):
@@ -532,6 +617,531 @@ class TestVcsHelpers(unittest.TestCase):
                 repo = repository.getGithubRepositoryFromGitDir(wtWorkDir)
                 assert repo is not None
                 self.assertEqual(repo.name, "w3c/csswg-drafts")
+
+    def test_nearest_vcs_wins_for_nested_git_and_hg(self) -> None:
+        outerSha = "a" * 40
+        innerSha = "b" * 40
+        hgRev = "1234567890abcdef"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Outer .git with inner .hg -> inner .hg must win
+            outerGit = os.path.join(tmpdir, ".git")
+            os.makedirs(outerGit)
+            with open(os.path.join(outerGit, "HEAD"), "w", encoding="utf-8") as fh:
+                fh.write(outerSha + "\n")
+
+            innerHgRoot = os.path.join(tmpdir, "hg-child")
+            os.makedirs(os.path.join(innerHgRoot, ".hg"))
+            hgSubdir = os.path.join(innerHgRoot, "sub")
+            os.makedirs(hgSubdir)
+
+            with mock.patch("subprocess.check_output", return_value=f"{hgRev}\n".encode()) as mocked:
+                self.assertEqual(repository.getVcsRevision(hgSubdir), hgRev)
+                mocked.assert_called_once()
+                self.assertEqual(mocked.call_args.args[0][0], "hg")
+
+            # Nested .git inside that .hg -> innermost .git must win without calling hg
+            innerGitRoot = os.path.join(hgSubdir, "git-grandchild")
+            os.makedirs(os.path.join(innerGitRoot, ".git"))
+            with open(os.path.join(innerGitRoot, ".git", "HEAD"), "w", encoding="utf-8") as fh:
+                fh.write(innerSha + "\n")
+            with mock.patch("subprocess.check_output", side_effect=AssertionError("should not spawn subprocess")):
+                self.assertEqual(repository.getVcsRevision(innerGitRoot), innerSha)
+
+    def test_github_dotted_repo_names(self) -> None:
+        for url, expectedName in (
+            ("git@github.com:w3c/w3c.github.io.git", "w3c/w3c.github.io"),
+            ("git@github.com:w3c/w3c.github.io", "w3c/w3c.github.io"),
+            ("https://github.com/w3c/w3c.github.io", "w3c/w3c.github.io"),
+            ("https://github.com/w3c/w3c.github.io/", "w3c/w3c.github.io"),
+            ("https://github.com/w3c/spec.bs.git", "w3c/spec.bs"),
+            ("https://github.com/w3c/spec.bs", "w3c/spec.bs"),
+        ):
+            repo = repository.parseGithubRepositoryUrl(url)
+            self.assertIsNotNone(repo, msg=url)
+            assert repo is not None
+            self.assertEqual(repo.name, expectedName)
+
+        self.assertIsNone(repository.parseGithubRepositoryUrl("https://github.com/w3c/."))
+        self.assertIsNone(repository.parseGithubRepositoryUrl("https://github.com/w3c/.."))
+
+        parsedShorthand = metadata.parsers.parseRepository("Repository", "w3c/w3c.github.io", None)
+        self.assertIsInstance(parsedShorthand, repository.GithubRepository)
+        assert isinstance(parsedShorthand, repository.GithubRepository)
+        self.assertEqual(parsedShorthand.name, "w3c/w3c.github.io")
+
+    def test_repository_formatIssueUrl_and_abc(self) -> None:
+        ghRepo = repository.GithubRepository("com", "w3c", "w3c.github.io")
+        self.assertEqual(ghRepo.formatIssueUrl(), "https://github.com/w3c/w3c.github.io/issues/")
+        self.assertEqual(ghRepo.formatIssueUrl("42"), "https://github.com/w3c/w3c.github.io/issues/42")
+
+        parsedUnknown = metadata.parsers.parseRepository("Repository", "https://code.example.com/spec", None)
+        self.assertIsInstance(parsedUnknown, repository.UnknownRepository)
+        assert isinstance(parsedUnknown, repository.UnknownRepository)
+        self.assertEqual(parsedUnknown.formatIssueUrl(), "https://code.example.com/spec")
+        self.assertEqual(parsedUnknown.formatIssueUrl("42"), "https://code.example.com/spec")
+
+        with self.assertRaises(TypeError):
+            # pylint: disable=abstract-class-instantiated
+            repository.Repository(url="https://code.example.com/spec")  # type: ignore[abstract]
+
+
+class TestFatalBuildError(unittest.TestCase):
+    def test_early_and_late_die_raise_fatal_build_error(self) -> None:
+        bufEarly = io.StringIO()
+        with m.newMessageState(fh=bufEarly, printMode="plain", dieOn="fatal", dieWhen="early"):
+            with self.assertRaises(m.FatalBuildError) as ctx:
+                m.die("boom")
+            self.assertEqual(ctx.exception.exitCode, 2)
+        self.assertIn("FATAL ERROR: boom", bufEarly.getvalue())
+        self.assertIn("Did not generate", bufEarly.getvalue())
+
+        bufLate = io.StringIO()
+        with m.newMessageState(fh=bufLate, printMode="plain", dieOn="warning", dieWhen="late"):
+            m.warn("heads up")
+            with self.assertRaises(m.FatalBuildError) as ctx2:
+                m.retroactivelyCheckErrorLevel(timing="late")
+            self.assertEqual(ctx2.exception.exitCode, 2)
+        self.assertIn("WARNING: heads up", bufLate.getvalue())
+        self.assertIn("Did not generate", bufLate.getvalue())
+
+    def test_metadata_addData_does_not_swallow_fatal_build_error(self) -> None:
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="fatal", dieWhen="early"):
+            md = metadata.MetadataLayer()
+            with self.assertRaises(m.FatalBuildError):
+                md.addData("Date", "not-a-valid-date")
+        self.assertNotIn("Error while parsing", buf.getvalue())
+
+    def test_cli_main_translates_fatal_build_error_to_exit_code_2(self) -> None:
+        from bikeshed import cli  # noqa: PLC0415
+
+        buf = io.StringIO()
+        with (
+            m.newMessageState(fh=buf, printMode="plain"),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["bikeshed", "--no-update", "--die-on=fatal", "--die-when=early", "--print=plain", "spec"],
+            ),
+            mock.patch.object(cli, "handleSpec", side_effect=lambda *_a: m.die("cli boom")),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            cli.main()
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("cli boom", buf.getvalue())
+
+
+class TestPlatformPathsAndReadonly(unittest.TestCase):
+    def test_platform_data_and_cache_defaults(self) -> None:
+        ver = f"v{config.DATA_FORMAT_VERSION}"
+        with (
+            mock.patch.object(sys, "platform", "linux"),
+            mock.patch.object(os, "path", posixpath),
+            mock.patch.object(posixpath, "expanduser", return_value="/home/alice"),
+        ):
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(
+                    config.dataPath("manifest.txt"),
+                    f"/home/alice/.local/share/bikeshed/spec-data/{ver}/manifest.txt",
+                )
+                self.assertEqual(
+                    config.cachePath("github-issues.json"),
+                    "/home/alice/.cache/bikeshed/github-issues.json",
+                )
+                self.assertEqual(config.configPath("biblio.json"), "/home/alice/.config/bikeshed/biblio.json")
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_DATA_HOME": "/srv/data", "XDG_CACHE_HOME": "/srv/cache", "XDG_CONFIG_HOME": "/srv/config"},
+                clear=True,
+            ):
+                self.assertEqual(config.dataPath(), f"/srv/data/bikeshed/spec-data/{ver}")
+                self.assertEqual(config.cachePath(), "/srv/cache/bikeshed")
+                self.assertEqual(config.configPath(), "/srv/config/bikeshed")
+            # Relative XDG paths must be ignored per the XDG Base Directory Specification.
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_DATA_HOME": "rel/data", "XDG_CACHE_HOME": "rel/cache", "XDG_CONFIG_HOME": "rel/config"},
+                clear=True,
+            ):
+                self.assertEqual(config.dataPath(), f"/home/alice/.local/share/bikeshed/spec-data/{ver}")
+                self.assertEqual(config.cachePath(), "/home/alice/.cache/bikeshed")
+                self.assertEqual(config.configPath(), "/home/alice/.config/bikeshed")
+
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(os, "path", posixpath),
+            mock.patch.object(posixpath, "expanduser", return_value="/Users/alice"),
+            mock.patch.dict(
+                os.environ,
+                {"XDG_DATA_HOME": "/ignored", "XDG_CACHE_HOME": "/ignored", "XDG_CONFIG_HOME": "/ignored"},
+                clear=True,
+            ),
+        ):
+            self.assertEqual(config.dataPath(), f"/Users/alice/Library/Application Support/bikeshed/spec-data/{ver}")
+            self.assertEqual(config.cachePath(), "/Users/alice/Library/Caches/bikeshed")
+            self.assertEqual(config.configPath(), "/Users/alice/Library/Application Support/bikeshed")
+
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(os, "path", ntpath),
+            mock.patch.object(ntpath, "expanduser", return_value=r"C:\Users\alice"),
+        ):
+            with mock.patch.dict(
+                os.environ,
+                {"LOCALAPPDATA": r"D:\LocalAppData", "APPDATA": r"D:\RoamingAppData"},
+                clear=True,
+            ):
+                self.assertEqual(config.dataPath(), rf"D:\LocalAppData\bikeshed\spec-data\{ver}")
+                self.assertEqual(config.cachePath(), r"D:\LocalAppData\bikeshed\Cache")
+                self.assertEqual(config.configPath(), r"D:\RoamingAppData\bikeshed")
+            with mock.patch.dict(
+                os.environ,
+                {"LOCALAPPDATA": r"\drive-relative", "APPDATA": r"\drive-relative"},
+                clear=True,
+            ):
+                self.assertEqual(config.dataPath(), rf"C:\Users\alice\AppData\Local\bikeshed\spec-data\{ver}")
+                self.assertEqual(config.cachePath(), r"C:\Users\alice\AppData\Local\bikeshed\Cache")
+                self.assertEqual(config.configPath(), r"C:\Users\alice\AppData\Roaming\bikeshed")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(config.dataPath(), rf"C:\Users\alice\AppData\Local\bikeshed\spec-data\{ver}")
+                self.assertEqual(config.cachePath(), r"C:\Users\alice\AppData\Local\bikeshed\Cache")
+                self.assertEqual(config.configPath(), r"C:\Users\alice\AppData\Roaming\bikeshed")
+
+    def test_env_overrides_and_requester_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            customData = os.path.join(tmpdir, "my-data")
+            customCache = os.path.join(tmpdir, "my-cache")
+            with mock.patch.dict(
+                os.environ,
+                {"BIKESHED_DATA_DIR": customData, "BIKESHED_CACHE_DIR": customCache},
+                clear=False,
+            ):
+                self.assertEqual(config.dataPath("anchors.data"), os.path.join(customData, "anchors.data"))
+                self.assertEqual(
+                    config.cachePath("github-issues.json"),
+                    os.path.join(customCache, "github-issues.json"),
+                )
+                self.assertEqual(
+                    retrieve.DataFileRequester(fileType="latest").path("manifest.txt"),
+                    os.path.join(customData, "manifest.txt"),
+                )
+                self.assertEqual(
+                    retrieve.DataFileRequester(fileType="readonly").path("manifest.txt"),
+                    config.readonlyDataPath("manifest.txt"),
+                )
+
+    def test_boilerplate_retrieval_falls_back_to_readonly_when_data_dir_empty(self) -> None:
+        from bikeshed import InputSource, Spec  # noqa: PLC0415
+
+        bsText = """<pre class=metadata>
+Title: Fallback Check
+Group: test
+Shortname: fallback-check
+Level: 1
+Status: LS
+ED: https://example.com/fallback-check
+Abstract: Testing readonly boilerplate fallback.
+Editor: Example Editor
+Date: 1970-01-01
+</pre>
+A [=string=] per [[!INFRA]].
+"""
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.dict(
+                os.environ,
+                {
+                    "BIKESHED_DATA_DIR": os.path.join(tmpdir, "nonexistent-data"),
+                    "BIKESHED_CACHE_DIR": os.path.join(tmpdir, "nonexistent-cache"),
+                },
+                clear=False,
+            ),
+            m.newMessageState(fh=io.StringIO(), printMode="plain", dieOn="nothing"),
+            Spec(
+                inputSource=InputSource.StringInputSource(bsText, sourceName="<unit-test>"),
+                fileRequester=retrieve.defaultRequester,
+            ) as doc,
+        ):
+            doc.preprocess()
+            self.assertIn("Fallback Check", doc.serialize() or "")
+
+    def test_copyanything_restores_write_permissions_from_readonly_source(self) -> None:
+        from bikeshed.update.main import copyanything  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            srcDir = os.path.join(tmpdir, "src")
+            nestedDir = os.path.join(srcDir, "sub")
+            os.makedirs(nestedDir)
+            srcFile = os.path.join(nestedDir, "data.txt")
+            with open(srcFile, "w", encoding="utf-8") as fh:
+                fh.write("hello")
+            os.chmod(srcFile, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+            if sys.platform != "win32":
+                os.chmod(nestedDir, stat.S_IRUSR | stat.S_IXUSR)
+                os.chmod(srcDir, stat.S_IRUSR | stat.S_IXUSR)
+            dstDir = os.path.join(tmpdir, "dst")
+            try:
+                copyanything(srcDir, dstDir)
+                copiedFile = os.path.join(dstDir, "sub", "data.txt")
+                self.assertTrue(os.access(dstDir, os.W_OK))
+                self.assertTrue(os.access(os.path.join(dstDir, "sub"), os.W_OK))
+                self.assertTrue(os.access(copiedFile, os.W_OK))
+                # Overwriting a previously read-only destination also succeeds.
+                os.chmod(copiedFile, stat.S_IRUSR)
+                if sys.platform != "win32":
+                    os.chmod(os.path.join(dstDir, "sub"), stat.S_IRUSR | stat.S_IXUSR)
+                copyanything(srcDir, dstDir)
+                self.assertTrue(os.access(copiedFile, os.W_OK))
+            finally:
+                if sys.platform != "win32":
+                    os.chmod(srcDir, stat.S_IRWXU)
+                    os.chmod(nestedDir, stat.S_IRWXU)
+                os.chmod(srcFile, stat.S_IRUSR | stat.S_IWUSR)
+
+    def test_github_issues_cache_uses_cache_dir(self) -> None:
+        import requests  # noqa: PLC0415
+
+        from bikeshed import InputSource, Spec, admonitions  # noqa: PLC0415
+
+        fakeResponse = mock.Mock()
+        fakeResponse.status_code = 200
+        fakeResponse.headers = {"ETag": '"etag-1"'}
+        fakeResponse.json.return_value = {"number": 42, "title": "Cached Title", "body_html": "<p>Body</p>"}
+
+        bsText = """<pre class=metadata>
+Title: Issue Cache Check
+Group: test
+Shortname: issue-cache
+Level: 1
+Status: LS
+ED: https://example.com/issue-cache
+Abstract: Test.
+Editor: Example Editor
+Repository: example/repo
+Inline GitHub Issues: title
+</pre>
+<p class=issue data-remote-issue-id='example/repo#42'>Issue</p>
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cacheDir = os.path.join(tmpdir, "cache-root")
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"BIKESHED_DATA_DIR": os.path.join(tmpdir, "empty-data"), "BIKESHED_CACHE_DIR": cacheDir},
+                    clear=False,
+                ),
+                mock.patch.object(requests, "get", return_value=fakeResponse),
+                m.newMessageState(fh=io.StringIO(), printMode="plain", dieOn="nothing"),
+                Spec(
+                    inputSource=InputSource.StringInputSource(bsText, sourceName="<unit-test>"),
+                    fileRequester=retrieve.defaultRequester,
+                ) as doc,
+            ):
+                doc.assembleDocument()
+                admonitions.processIssuesAndExamples(doc)
+                admonitions.inlineRemoteIssues(doc)
+            cacheFile = os.path.join(cacheDir, "github-issues.json")
+            self.assertTrue(os.path.isfile(cacheFile))
+            with open(cacheFile, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(saved["example/repo/42"]["title"], "Cached Title")
+
+    def test_manifest_sunset_and_channel_incompatibility_skip_manual_fallback(self) -> None:
+        from bikeshed.update import main as updateMain  # noqa: PLC0415
+        from bikeshed.update import manifest as manifestMod  # noqa: PLC0415
+        from bikeshed.update import updateBoilerplates, updateCrossRefs, updateManifest  # noqa: PLC0415
+        from bikeshed.update.mode import UpdateMode  # noqa: PLC0415
+
+        ver = manifestMod.CURRENT_VERSION
+        with self.assertRaises(manifestMod.UnsupportedManifestVersionError):
+            manifestMod.Manifest.fromString(f"manifest version={ver + 1} {{\n}}\n")
+
+        sunsetManifest = manifestMod.Manifest(version=ver, sunset="Upgrade to next major.")
+        reparsed = manifestMod.Manifest.fromString(str(sunsetManifest))
+        self.assertIsNotNone(reparsed)
+        assert reparsed is not None
+        self.assertEqual(reparsed.sunset, "Upgrade to next major.")
+
+        stubParsed = manifestMod.Manifest.fromString(f'manifest version={ver} sunset="Retired." {{\n}}\n')
+        self.assertIsNotNone(stubParsed)
+        assert stubParsed is not None
+        self.assertEqual(stubParsed.sunset, "Retired.")
+
+        cases = [
+            (404, "Not Found", "HTTP 404"),
+            (410, "Gone", "HTTP 410"),
+            (200, f'manifest version={ver} sunset="Please upgrade." {{\n}}\n', "Please upgrade."),
+            (200, f"manifest version={ver + 1} {{\n}}\n", f"Manifest version {ver + 1}"),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for statusCode, body, expectedMsg in cases:
+                fakeResp = mock.Mock(status_code=statusCode, text=body)
+                buf = io.StringIO()
+                with (
+                    m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"),
+                    mock.patch.object(updateManifest.requests, "get", return_value=fakeResp),
+                    mock.patch.object(
+                        updateCrossRefs,
+                        "update",
+                        side_effect=AssertionError("must not fall back to manual update"),
+                    ),
+                ):
+                    self.assertIsNone(updateMain.update(path=tmpdir, updateMode=UpdateMode.BOTH))
+                self.assertIn(expectedMsg, buf.getvalue())
+                self.assertNotIn("Falling back to a manual update", buf.getvalue())
+
+            bpVer = updateBoilerplates.BOILERPLATE_VERSION
+            bpCases = [
+                (410, "Gone", "HTTP 410"),
+                (200, f'manifest version={bpVer} sunset="Use v2." {{\n}}\n', "Use v2."),
+                (200, f"manifest version={bpVer + 1} {{\n}}\n", f"Manifest version {bpVer + 1}"),
+            ]
+            for statusCode, body, expectedMsg in bpCases:
+                fakeResp = mock.Mock(status_code=statusCode, text=body)
+                buf = io.StringIO()
+                with (
+                    m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"),
+                    mock.patch.object(updateBoilerplates.requests, "get", return_value=fakeResp),
+                ):
+                    self.assertIsNone(updateBoilerplates.update(tmpdir))
+                self.assertIn(expectedMsg, buf.getvalue())
+                self.assertNotIn("Error parsing the boilerplate manifest", buf.getvalue())
+
+            # Matching timestamp does not skip updating when local manifest version differs.
+            sameDt = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+            oldLocal = manifestMod.Manifest(dt=sameDt, version=ver - 1, entries={"specs.json": "abc"})
+            newRemote = manifestMod.Manifest(dt=sameDt, version=ver, entries={"specs.json": "def"})
+            oldLocal.save(tmpdir)
+            with open(os.path.join(tmpdir, "specs.json"), "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            fakeResp = mock.Mock(status_code=200, text=str(newRemote))
+            buf = io.StringIO()
+            with (
+                m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"),
+                mock.patch.object(updateManifest.requests, "get", return_value=fakeResp),
+            ):
+                updateManifest.updateByManifest(tmpdir, dryRun=True, updateMode=UpdateMode.MANIFEST)
+            self.assertNotIn("already up-to-date", buf.getvalue())
+
+    def test_user_config_directory_loading_precedence_and_opt_out(self) -> None:
+        from bikeshed import Spec  # noqa: PLC0415
+        from bikeshed.cli.parser import createParser  # noqa: PLC0415
+        from bikeshed.Spec import BuildOptions  # noqa: PLC0415
+
+        cliOpts = createParser().parse_args(["--no-config", "spec"])
+        self.assertFalse(BuildOptions.fromCliOptions(cliOpts).useConfig)
+        defaultCliOpts = createParser().parse_args(["spec"])
+        self.assertTrue(BuildOptions.fromCliOptions(defaultCliOpts).useConfig)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfgDir = os.path.join(tmpdir, "config")
+            specDir = os.path.join(tmpdir, "spec")
+            bpDir = os.path.join(cfgDir, "boilerplate", "org-mycorp", "docs")
+            gramDir = os.path.join(cfgDir, "grammars")
+            os.makedirs(bpDir)
+            os.makedirs(gramDir)
+            os.makedirs(specDir)
+
+            with open(os.path.join(cfgDir, "boilerplate", "doctypes.kdl"), "w", encoding="utf-8") as fh:
+                fh.write('org "MYCORP" {\n    group "DOCS"\n    status "DRAFT" "MyCorp Draft"\n}\n')
+            with open(os.path.join(bpDir, "copyright.include"), "w", encoding="utf-8") as fh:
+                fh.write("<p class=copyright>Custom MyCorp Copyright</p>\n")
+            with open(os.path.join(cfgDir, "biblio.json"), "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "CFG-ONLY": {"title": "Config Only Ref", "href": "https://example.test/cfg"},
+                        "SHARED-REF": {"title": "From Config", "href": "https://example.test/shared-cfg"},
+                    },
+                    fh,
+                )
+            with open(os.path.join(specDir, "biblio.json"), "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"SHARED-REF": {"title": "From Spec Dir", "href": "https://example.test/shared-spec"}},
+                    fh,
+                )
+            with open(os.path.join(cfgDir, "anchors.bsdata"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    """spec: cfg-spec-1; urlPrefix: https://example.test/cfg-spec/; type: dfn
+\ttext: cfg widget; url: #cfg-widget
+\ttext: shared widget; url: #shared-widget-1
+spec: cfg-spec-2; urlPrefix: https://example.test/cfg-spec-2/; type: dfn
+\ttext: shared widget; url: #shared-widget-2
+""",
+                )
+            with open(os.path.join(cfgDir, "link-defaults.infotree"), "w", encoding="utf-8") as fh:
+                fh.write("info: link-defaults\n\ttype: dfn; spec: cfg-spec-2; text: shared widget\n")
+            with open(os.path.join(gramDir, "mycustomlang.json"), "w", encoding="utf-8") as fh:
+                json.dump({"scopeName": "source.mycustomlang", "name": "mycustomlang", "patterns": []}, fh)
+            with open(os.path.join(gramDir, "python.json"), "w", encoding="utf-8") as fh:
+                json.dump({"scopeName": "source.python.custom", "name": "python", "patterns": []}, fh)
+
+            specFile = os.path.join(specDir, "index.bs")
+            with open(specFile, "w", encoding="utf-8") as fh:
+                fh.write(
+                    """<pre class=metadata>
+Title: Config Dir Spec
+Org: mycorp
+Group: docs
+Shortname: cfg-dir-spec
+Level: 1
+Status: DRAFT
+ED: https://example.test/cfg-dir-spec
+Abstract: Verifies user configuration loading.
+Editor: Example Editor
+Date: 1970-01-01
+</pre>
+
+See [[CFG-ONLY]], [[SHARED-REF]], [=cfg widget=], and [=shared widget=].
+
+<pre highlight=mycustomlang>hello</pre>
+""",
+                )
+
+            env = {
+                "BIKESHED_CONFIG_DIR": cfgDir,
+                "BIKESHED_DATA_DIR": os.path.join(tmpdir, "empty-data"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                buf = io.StringIO()
+                with (
+                    m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"),
+                    Spec(inputFilename=specFile) as doc,
+                ):
+                    self.assertIsNotNone(doc.doctypes.getOrg("W3C"))
+                    self.assertIsNotNone(doc.doctypes.getOrg("MYCORP"))
+                    self.assertTrue(doc.highlightGrammars.hasGrammar("mycustomlang"))
+                    pyGrammar = doc.highlightGrammars.getGrammar("python")
+                    assert pyGrammar is not None
+                    self.assertEqual(pyGrammar["scopeName"], "source.python.custom")
+                    doc.highlightGrammars.addGrammar("python", {"scopeName": "source.python.spec", "patterns": []})
+                    specPyGrammar = doc.highlightGrammars.getGrammar("python")
+                    assert specPyGrammar is not None
+                    self.assertEqual(specPyGrammar["scopeName"], "source.python.spec")
+                    doc.preprocess()
+                    html = doc.serialize() or ""
+                self.assertIn("Custom MyCorp Copyright", html)
+                self.assertIn("Config Only Ref", html)
+                self.assertIn("From Spec Dir", html)
+                self.assertNotIn("From Config", html)
+                self.assertIn("https://example.test/cfg-spec/#cfg-widget", html)
+                self.assertIn("https://example.test/cfg-spec-2/#shared-widget-2", html)
+                self.assertNotIn("isn't a known syntax-highlighting language", buf.getvalue())
+
+                # Both --no-config (useConfig=False) and testing=True ignore BIKESHED_CONFIG_DIR.
+                for useConfig, testing in ((False, False), (True, True)):
+                    with (
+                        m.newMessageState(fh=io.StringIO(), printMode="plain", dieOn="nothing"),
+                        Spec(
+                            inputFilename=specFile,
+                            buildOptions=BuildOptions(useConfig=useConfig),
+                            testing=testing,
+                        ) as disabledDoc,
+                    ):
+                        self.assertIsNone(disabledDoc.doctypes.getOrg("MYCORP"))
+                        self.assertFalse(disabledDoc.highlightGrammars.hasGrammar("mycustomlang"))
+                        defaultPy = disabledDoc.highlightGrammars.getGrammar("python")
+                        assert defaultPy is not None
+                        self.assertEqual(defaultPy["scopeName"], "source.python")
 
 
 if __name__ == "__main__":

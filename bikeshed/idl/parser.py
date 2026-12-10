@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import itertools
 import re
 
 from .. import t
@@ -13,6 +12,7 @@ from .tokenizer import (
     FLOAT_KEYWORDS,
     FLOAT_LITERAL_KEYWORDS,
     GENERIC_SEQUENCE_TYPES,
+    NO_TOK,
     OBJECT_TYPES,
     OPERATION_NAME_KEYWORDS,
     PRIMITIVE_SIMPLE_KEYWORDS,
@@ -30,11 +30,8 @@ from .tokenizer import (
 )
 
 if t.TYPE_CHECKING:
-    from .tokenizer import IDLUIProtocol
+    from .tokenizer import IDLUIProtocol, TokenKind
 
-_STRIP_PARENS_RE = re.compile(r"(.*)\(.*\)(.*)")
-_METHOD_SIG_RE = re.compile(r"(.*)\((.*)\)(.*)")
-_FIND_METHOD_RE = re.compile(r"(?:([^./(]+)[./])?([^./(]+)(?:\((.*)\))?")
 # Comma-separated bare argument names (with optional `...` variadic prefix) cannot be a typed WebIDL ArgumentList
 # because every WebIDL Argument requires `<Type> <name>` (at least two tokens per argument).
 _BARE_ARG_NAMES_RE = re.compile(r"^(?:\.\.\.)?[A-Za-z0-9_-]+(?:\s*,\s*(?:\.\.\.)?[A-Za-z0-9_-]+)*$")
@@ -86,60 +83,55 @@ def _consumeTypeSuffixStartingWithArray(stream: TokenStream) -> None:
 
 
 def _consumeArgumentName(stream: TokenStream) -> int:
-    """Consume `ArgumentName := Identifier | ArgumentNameKeyword` and return its token index or -1."""
+    """Consume `ArgumentName := Identifier | ArgumentNameKeyword` and return its token index or `NO_TOK`."""
     pos = stream.pos
     kind = stream.kinds[pos]
     if kind == TOK_IDENT or (kind == TOK_KEYWORD and stream.texts[pos] in ARGUMENT_NAME_KEYWORDS):
         stream.pos = pos + 1
         return pos
-    return -1
+    return NO_TOK
 
 
 def _consumeAttributeName(stream: TokenStream) -> int:
-    """Consume `AttributeName := Identifier | AttributeNameKeyword` and return its token index or -1."""
+    """Consume `AttributeName := Identifier | AttributeNameKeyword` and return its token index or `NO_TOK`."""
     pos = stream.pos
     kind = stream.kinds[pos]
     if kind == TOK_IDENT or (kind == TOK_KEYWORD and stream.texts[pos] in ATTRIBUTE_NAME_KEYWORDS):
         stream.pos = pos + 1
         return pos
-    return -1
+    return NO_TOK
 
 
 def _consumeOperationName(stream: TokenStream) -> int:
-    """Consume `OperationName := Identifier | OperationNameKeyword` and return its token index or -1."""
+    """Consume `OperationName := Identifier | OperationNameKeyword` and return its token index or `NO_TOK`."""
     pos = stream.pos
     kind = stream.kinds[pos]
     if kind == TOK_IDENT or (kind == TOK_KEYWORD and stream.texts[pos] in OPERATION_NAME_KEYWORDS):
         stream.pos = pos + 1
         return pos
-    return -1
+    return NO_TOK
 
 
-class _ConstValue(t.NamedTuple):
-    tokIdx: int
-    isKeyword: bool
-
-
-_EXT_LITERAL_KIND: dict[int, int] = {
+_EXT_LITERAL_KIND: dict[TokenKind, ast.ExtAttrKind] = {
     TOK_STRING: ast.EXT_STRING,
     TOK_FLOAT: ast.EXT_DECIMAL,
     TOK_INT: ast.EXT_INT,
 }
 
 
-def _parseConstValue(stream: TokenStream) -> _ConstValue | None:
+def _parseConstValue(stream: TokenStream) -> bool:
     """Parse `ConstValue := "true" | "false" | FloatLiteral | <integer> | "null"`."""
     pos = stream.pos
     kind = stream.kinds[pos]
     if kind in (TOK_INT, TOK_FLOAT):
         stream.pos = pos + 1
-        return _ConstValue(pos, False)
+        return True
     if kind == TOK_KEYWORD:
         tok = stream.texts[pos]
         if tok in CONST_BOOL_NULL_KEYWORDS or tok in FLOAT_LITERAL_KEYWORDS:
             stream.pos = pos + 1
-            return _ConstValue(pos, True)
-    return None
+            return True
+    return False
 
 
 def _parseDefault(stream: TokenStream) -> ast.DefaultValue | None:
@@ -153,7 +145,7 @@ def _parseDefault(stream: TokenStream) -> ast.DefaultValue | None:
     kind = kinds[pos]
     if kind == TOK_STRING:
         stream.pos = pos + 1
-        return ast.DefaultValue(stream, startTok, pos + 1, valueTok=pos, isKeyword=False)
+        return ast.DefaultValue(stream, startTok, pos + 1)
     if kind == TOK_PUNCT:
         ch = texts[pos]
         if ch == "[" and kinds[pos + 1] == TOK_PUNCT and texts[pos + 1] == "]":
@@ -164,12 +156,10 @@ def _parseDefault(stream: TokenStream) -> ast.DefaultValue | None:
             return ast.DefaultValue(stream, startTok, pos + 2)
         return None
     stream.pos = pos
-    cv = _parseConstValue(stream)
-    if cv is None:
+    if not _parseConstValue(stream):
         stream.pos = startTok
         return None
-    valTok, isKw = cv
-    return ast.DefaultValue(stream, startTok, stream.pos, valueTok=valTok, isKeyword=isKw)
+    return ast.DefaultValue(stream, startTok, stream.pos)
 
 
 def _parsePrimitiveTypeTokens(stream: TokenStream) -> bool:
@@ -507,12 +497,12 @@ def _parseType(
 
 
 def _parseIgnoreInOut(stream: TokenStream) -> int:
-    """Return token index if current token is legacy `in`/`out`, else -1."""
+    """Return token index if current token is legacy `in`/`out`, else `NO_TOK`."""
     pos = stream.pos
     if stream.kinds[pos] == TOK_IDENT and stream.texts[pos] in ("in", "out"):
         stream.pos = pos + 1
         return pos
-    return -1
+    return NO_TOK
 
 
 def _parseIgnoreClause(stream: TokenStream) -> None:
@@ -583,7 +573,6 @@ def _parseArgument(stream: TokenStream, parent: ast.Construct | None) -> ast.Arg
 
     pos = stream.pos
     if kinds[pos] == TOK_KEYWORD and texts[pos] == "optional":
-        optTok = pos
         stream.pos = pos + 1
         ignTok = _parseIgnoreInOut(stream)
         argType = _parseType(stream, withExtAttrs=True, parent=None)
@@ -591,11 +580,11 @@ def _parseArgument(stream: TokenStream, parent: ast.Construct | None) -> ast.Arg
             stream.pos = startTok
             return None
         nameTok = _consumeArgumentName(stream)
-        if nameTok < 0:
+        if nameTok == NO_TOK:
             stream.pos = startTok
             return None
         default = _parseDefault(stream)
-        if ignTok >= 0:
+        if ignTok != NO_TOK:
             stream.reportIgnored(ignTok, ignTok + 1)
         arg = ast.Argument(
             stream,
@@ -607,7 +596,6 @@ def _parseArgument(stream: TokenStream, parent: ast.Construct | None) -> ast.Arg
             parent=parent,
             extendedAttributes=extAttrs,
             optional=True,
-            optionalTok=optTok,
             default=default,
         )
         _setExtAttrParent(extAttrs, arg)
@@ -617,23 +605,23 @@ def _parseArgument(stream: TokenStream, parent: ast.Construct | None) -> ast.Arg
     ignTok = _parseIgnoreInOut(stream)
     while True:
         argType = _parseType(stream, withExtAttrs=False, parent=None)
-        variadicTok = -1
-        nameTok = -1
+        variadic = False
+        nameTok = NO_TOK
         if argType is not None:
             if kinds[stream.pos] == TOK_PUNCT and texts[stream.pos] == "...":
-                variadicTok = stream.pos
+                variadic = True
                 stream.pos += 1
             nameTok = _consumeArgumentName(stream)
-        if (argType is None or nameTok < 0) and ignTok >= 0:
+        if (argType is None or nameTok == NO_TOK) and ignTok != NO_TOK:
             # Retry treating the legacy `in`/`out` token itself as a type name.
             stream.pos = ignTok
-            ignTok = -1
+            ignTok = NO_TOK
             continue
         break
-    if argType is None or nameTok < 0:
+    if argType is None or nameTok == NO_TOK:
         stream.pos = startTok
         return None
-    if ignTok >= 0:
+    if ignTok != NO_TOK:
         stream.reportIgnored(ignTok, ignTok + 1)
     arg = ast.Argument(
         stream,
@@ -644,8 +632,7 @@ def _parseArgument(stream: TokenStream, parent: ast.Construct | None) -> ast.Arg
         name=stripLeadingUnderscore(texts[nameTok]),
         parent=parent,
         extendedAttributes=extAttrs,
-        variadic=variadicTok >= 0,
-        variadicTok=variadicTok,
+        variadic=variadic,
     )
     _setExtAttrParent(extAttrs, arg)
     return arg
@@ -967,21 +954,16 @@ def _parseConst(
     if kinds[eqTok] != TOK_PUNCT or texts[eqTok] != "=":
         return None
     stream.pos = eqTok + 1
-    cv = _parseConstValue(stream)
-    if cv is None:
+    if not _parseConstValue(stream):
         return None
-    valTok, valIsKw = cv
     _consumeSemicolon(stream)
     const = ast.Const(
         stream,
         startTok,
         stream.pos,
-        constTok=constTok,
         constType=constType,
         nameTok=nameTok,
         name=stripLeadingUnderscore(texts[nameTok]),
-        valueTok=valTok,
-        valueIsKeyword=valIsKw,
         parent=parent,
         extendedAttributes=extAttrs,
     )
@@ -995,27 +977,24 @@ def _parseAttributeRest(
     extAttrs: ast.ExtendedAttributeList | None,
     parent: ast.Construct | None,
     *,
-    inheritTok: int = -1,
-    staticTok: int = -1,
-    stringifierTok: int = -1,
+    stringifierTok: int = NO_TOK,
 ) -> ast.Attribute | None:
     """Parse `["readonly"] "attribute" TypeWithExtendedAttributes AttributeName [Ignore] ";"`."""
     kinds = stream.kinds
     texts = stream.texts
     pos = stream.pos
-    readonlyTok = -1
+    readonly = False
     if kinds[pos] == TOK_KEYWORD and texts[pos] == "readonly":
-        readonlyTok = pos
+        readonly = True
         pos += 1
     if kinds[pos] != TOK_KEYWORD or texts[pos] != "attribute":
         return None
-    attrKwTok = pos
     stream.pos = pos + 1
     attrType = _parseType(stream, withExtAttrs=True, parent=None)
     if attrType is None:
         return None
     nameTok = _consumeAttributeName(stream)
-    if nameTok < 0:
+    if nameTok == NO_TOK:
         return None
     _parseIgnoreClause(stream)
     _consumeSemicolon(stream)
@@ -1023,15 +1002,12 @@ def _parseAttributeRest(
         stream,
         startTok,
         stream.pos,
-        attrKeywordTok=attrKwTok,
         attrType=attrType,
         nameTok=nameTok,
         name=stripLeadingUnderscore(texts[nameTok]),
         parent=parent,
         extendedAttributes=extAttrs,
-        readonlyTok=readonlyTok,
-        inheritTok=inheritTok,
-        staticTok=staticTok,
+        readonly=readonly,
         stringifierTok=stringifierTok,
     )
     _setExtAttrParent(extAttrs, attr)
@@ -1045,10 +1021,9 @@ def _parseOperationRest(
     parent: ast.Construct | None,
     returnType: ast.IdlType,
     *,
-    idlType: str = "method",
+    idlType: ast.IdlConstructType = "method",
     specialToks: list[int] | None = None,
-    staticTok: int = -1,
-    stringifierTok: int = -1,
+    stringifierTok: int = NO_TOK,
 ) -> ast.Operation | None:
     """Parse `[OperationName] "(" [ArgumentList] ")" [Ignore] ";"`."""
     kinds = stream.kinds
@@ -1068,11 +1043,11 @@ def _parseOperationRest(
     _parseIgnoreClause(stream)
     _consumeSemicolon(stream)
 
-    if nameTok >= 0:
+    if nameTok != NO_TOK:
         opName: str | None = stripLeadingUnderscore(texts[nameTok])
     elif specialToks:
         opName = f"__{texts[specialToks[0]]}__"
-    elif stringifierTok >= 0:
+    elif stringifierTok != NO_TOK:
         opName = "__stringifier__"
     else:
         opName = None
@@ -1087,7 +1062,6 @@ def _parseOperationRest(
         returnType=returnType,
         arguments=args,
         specialToks=specialToks,
-        staticTok=staticTok,
         stringifierTok=stringifierTok,
         parent=parent,
         extendedAttributes=extAttrs,
@@ -1197,17 +1171,16 @@ def _parseStaticMember(
     parent: ast.Construct | None,
 ) -> ast.Construct | None:
     """Parse `"static" (AttributeRest | Type OperationRest)`."""
-    staticTok = stream.pos
     kinds = stream.kinds
     texts = stream.texts
-    stream.pos = staticTok + 1
+    stream.pos += 1
     pos = stream.pos
     if kinds[pos] == TOK_KEYWORD and texts[pos] in ("readonly", "attribute"):
-        return _parseAttributeRest(stream, startTok, extAttrs, parent, staticTok=staticTok)
+        return _parseAttributeRest(stream, startTok, extAttrs, parent)
     retType = _parseType(stream, withExtAttrs=False, parent=None)
     if retType is None:
         return None
-    return _parseOperationRest(stream, startTok, extAttrs, parent, retType, staticTok=staticTok)
+    return _parseOperationRest(stream, startTok, extAttrs, parent, retType)
 
 
 def _parseIterable(
@@ -1279,7 +1252,7 @@ def _parseMaplike(
     extAttrs: ast.ExtendedAttributeList | None,
     parent: ast.Construct | None,
     *,
-    readonlyTok: int = -1,
+    readonly: bool = False,
 ) -> ast.MaplikeMember | None:
     """Parse `["readonly"] "maplike" "<" TypeWithExtAttrs "," TypeWithExtAttrs ">" ";"`."""
     kwTok = stream.pos
@@ -1304,7 +1277,7 @@ def _parseMaplike(
         keywordTok=kwTok,
         keyType=keyType,
         valueType=valType,
-        readonlyTok=readonlyTok,
+        readonly=readonly,
         parent=parent,
         extendedAttributes=extAttrs,
     )
@@ -1318,7 +1291,7 @@ def _parseSetlike(
     extAttrs: ast.ExtendedAttributeList | None,
     parent: ast.Construct | None,
     *,
-    readonlyTok: int = -1,
+    readonly: bool = False,
 ) -> ast.SetlikeMember | None:
     """Parse `["readonly"] "setlike" "<" TypeWithExtAttrs ">" ";"`."""
     kwTok = stream.pos
@@ -1338,7 +1311,7 @@ def _parseSetlike(
         stream.pos,
         keywordTok=kwTok,
         elemType=elemType,
-        readonlyTok=readonlyTok,
+        readonly=readonly,
         parent=parent,
         extendedAttributes=extAttrs,
     )
@@ -1392,10 +1365,10 @@ def _parseInterfaceMember(stream: TokenStream, parent: ast.Construct) -> ast.Con
             nxt = texts[pos + 1]
             if nxt == "maplike":
                 stream.pos = pos + 1
-                member = _parseMaplike(stream, startTok, extAttrs, parent, readonlyTok=pos)
+                member = _parseMaplike(stream, startTok, extAttrs, parent, readonly=True)
             elif nxt == "setlike":
                 stream.pos = pos + 1
-                member = _parseSetlike(stream, startTok, extAttrs, parent, readonlyTok=pos)
+                member = _parseSetlike(stream, startTok, extAttrs, parent, readonly=True)
             elif nxt == "attribute":
                 member = _parseAttributeRest(stream, startTok, extAttrs, parent)
     elif kw == "maplike":
@@ -1404,7 +1377,7 @@ def _parseInterfaceMember(stream: TokenStream, parent: ast.Construct) -> ast.Con
         member = _parseSetlike(stream, startTok, extAttrs, parent)
     elif kw == "inherit":
         stream.pos = pos + 1
-        member = _parseAttributeRest(stream, startTok, extAttrs, parent, inheritTok=pos)
+        member = _parseAttributeRest(stream, startTok, extAttrs, parent)
     elif kw == "attribute":
         member = _parseAttributeRest(stream, startTok, extAttrs, parent)
     elif kw in SPECIAL_KEYWORDS:
@@ -1501,9 +1474,9 @@ def _parseDictionaryMember(stream: TokenStream, parent: ast.Construct) -> ast.Co
             stream.pos = startTok
             return _parseSyntaxError(stream, parent)
 
-    requiredTok = -1
+    required = False
     if kinds[stream.pos] == TOK_KEYWORD and texts[stream.pos] == "required":
-        requiredTok = stream.pos
+        required = True
         stream.pos += 1
 
     memberType = _parseType(stream, withExtAttrs=True, parent=None)
@@ -1526,7 +1499,7 @@ def _parseDictionaryMember(stream: TokenStream, parent: ast.Construct) -> ast.Co
         memberType=memberType,
         nameTok=nameTok,
         name=stripLeadingUnderscore(texts[nameTok]),
-        requiredTok=requiredTok,
+        required=required,
         default=default,
         parent=parent,
         extendedAttributes=extAttrs,
@@ -1540,9 +1513,8 @@ def _parseInterfaceBody(
     startTok: int,
     extAttrs: ast.ExtendedAttributeList | None,
     *,
-    partialTok: int,
-    interfaceTok: int,
-    mixinTok: int,
+    partial: bool,
+    isMixin: bool,
     ownerParent: ast.Construct | None = None,
 ) -> ast.Interface | None:
     """Parse `Identifier [Inheritance] "{" Member* "}" ";"` for `interface` or `interface mixin`."""
@@ -1561,12 +1533,11 @@ def _parseInterfaceBody(
         stream,
         startTok,
         stream.pos,
-        interfaceTok=interfaceTok,
         nameTok=nameTok,
         name=stripLeadingUnderscore(texts[nameTok]),
         members=[],
-        partialTok=partialTok,
-        mixinTok=mixinTok,
+        partial=partial,
+        isMixin=isMixin,
         inheritance=inheritance,
         parent=ownerParent,
         extendedAttributes=extAttrs if ownerParent is None else None,
@@ -1575,7 +1546,7 @@ def _parseInterfaceBody(
         _setExtAttrParent(extAttrs, iface)
     memberParent: ast.Construct = ownerParent if ownerParent is not None else iface
 
-    parseMember = _parseMixinMember if mixinTok >= 0 else _parseInterfaceMember
+    parseMember = _parseMixinMember if isMixin else _parseInterfaceMember
     while stream.pos < stream.n:
         if kinds[stream.pos] == TOK_PUNCT and texts[stream.pos] == "}":
             stream.pos += 1
@@ -1591,8 +1562,7 @@ def _parseNamespace(
     startTok: int,
     extAttrs: ast.ExtendedAttributeList | None,
     *,
-    partialTok: int,
-    namespaceTok: int,
+    partial: bool,
 ) -> ast.Namespace | None:
     """Parse `Identifier "{" NamespaceMember* "}" ";"`."""
     kinds = stream.kinds
@@ -1609,11 +1579,10 @@ def _parseNamespace(
         stream,
         startTok,
         stream.pos,
-        namespaceTok=namespaceTok,
         nameTok=nameTok,
         name=stripLeadingUnderscore(texts[nameTok]),
         members=[],
-        partialTok=partialTok,
+        partial=partial,
         extendedAttributes=extAttrs,
     )
     _setExtAttrParent(extAttrs, ns)
@@ -1632,8 +1601,7 @@ def _parseDictionary(
     startTok: int,
     extAttrs: ast.ExtendedAttributeList | None,
     *,
-    partialTok: int,
-    dictionaryTok: int,
+    partial: bool,
 ) -> ast.Dictionary | None:
     """Parse `Identifier [Inheritance] "{" DictionaryMember* "}" ";"`."""
     kinds = stream.kinds
@@ -1651,11 +1619,10 @@ def _parseDictionary(
         stream,
         startTok,
         stream.pos,
-        dictionaryTok=dictionaryTok,
         nameTok=nameTok,
         name=stripLeadingUnderscore(texts[nameTok]),
         members=[],
-        partialTok=partialTok,
+        partial=partial,
         inheritance=inheritance,
         extendedAttributes=extAttrs,
     )
@@ -1708,7 +1675,6 @@ def _parseEnum(
         stream,
         startTok,
         stream.pos,
-        enumTok=enumTok,
         nameTok=nameTok,
         name=stripLeadingUnderscore(texts[nameTok]),
         valueToks=valueToks,
@@ -1738,7 +1704,6 @@ def _parseTypedef(
         stream,
         startTok,
         stream.pos,
-        typedefTok=typedefTok,
         targetType=targetType,
         nameTok=nameTok,
         name=stripLeadingUnderscore(stream.texts[nameTok]),
@@ -1761,17 +1726,17 @@ def _parseCallback(
 
     # callback [partial] interface [mixin] ...
     if kinds[pos] == TOK_KEYWORD and texts[pos] in ("partial", "interface"):
-        partialTok = -1
+        partial = False
+        ifaceStartTok = pos
         if texts[pos] == "partial":
-            partialTok = pos
+            partial = True
             pos += 1
         if kinds[pos] != TOK_KEYWORD or texts[pos] != "interface":
             return None
-        ifaceTok = pos
         pos += 1
-        mixinTok = -1
+        isMixin = False
         if kinds[pos] == TOK_KEYWORD and texts[pos] == "mixin":
-            mixinTok = pos
+            isMixin = True
             pos += 1
         stream.pos = pos
         # Pre-create callback so interface members get callback as their parent (matching widlparser).
@@ -1782,7 +1747,6 @@ def _parseCallback(
             stream,
             startTok,
             pos,
-            callbackTok=callbackTok,
             nameTok=pos,
             name=cbName,
             extendedAttributes=extAttrs,
@@ -1790,11 +1754,10 @@ def _parseCallback(
         _setExtAttrParent(extAttrs, cb)
         iface = _parseInterfaceBody(
             stream,
-            ifaceTok if partialTok < 0 else partialTok,
+            ifaceStartTok,
             None,
-            partialTok=partialTok,
-            interfaceTok=ifaceTok,
-            mixinTok=mixinTok,
+            partial=partial,
+            isMixin=isMixin,
             ownerParent=cb,
         )
         if iface is None:
@@ -1827,7 +1790,6 @@ def _parseCallback(
         stream,
         startTok,
         stream.pos,
-        callbackTok=callbackTok,
         nameTok=nameTok,
         name=stripLeadingUnderscore(texts[nameTok]),
         returnType=retType,
@@ -1866,47 +1828,45 @@ def _parseTopLevel(stream: TokenStream) -> ast.Construct:
             if kinds[nxt] == TOK_KEYWORD:
                 ntok = texts[nxt]
                 if ntok == "interface":
-                    mixinTok = -1
+                    isMixin = False
                     after = nxt + 1
                     if kinds[after] == TOK_KEYWORD and texts[after] == "mixin":
-                        mixinTok = after
+                        isMixin = True
                         after += 1
                     stream.pos = after
                     construct = _parseInterfaceBody(
                         stream,
                         startTok,
                         extAttrs,
-                        partialTok=pos,
-                        interfaceTok=nxt,
-                        mixinTok=mixinTok,
+                        partial=True,
+                        isMixin=isMixin,
                     )
                 elif ntok == "namespace":
                     stream.pos = nxt + 1
-                    construct = _parseNamespace(stream, startTok, extAttrs, partialTok=pos, namespaceTok=nxt)
+                    construct = _parseNamespace(stream, startTok, extAttrs, partial=True)
                 elif ntok == "dictionary":
                     stream.pos = nxt + 1
-                    construct = _parseDictionary(stream, startTok, extAttrs, partialTok=pos, dictionaryTok=nxt)
+                    construct = _parseDictionary(stream, startTok, extAttrs, partial=True)
         elif tok == "interface":
-            mixinTok = -1
+            isMixin = False
             after = pos + 1
             if kinds[after] == TOK_KEYWORD and texts[after] == "mixin":
-                mixinTok = after
+                isMixin = True
                 after += 1
             stream.pos = after
             construct = _parseInterfaceBody(
                 stream,
                 startTok,
                 extAttrs,
-                partialTok=-1,
-                interfaceTok=pos,
-                mixinTok=mixinTok,
+                partial=False,
+                isMixin=isMixin,
             )
         elif tok == "namespace":
             stream.pos = pos + 1
-            construct = _parseNamespace(stream, startTok, extAttrs, partialTok=-1, namespaceTok=pos)
+            construct = _parseNamespace(stream, startTok, extAttrs, partial=False)
         elif tok == "dictionary":
             stream.pos = pos + 1
-            construct = _parseDictionary(stream, startTok, extAttrs, partialTok=-1, dictionaryTok=pos)
+            construct = _parseDictionary(stream, startTok, extAttrs, partial=False)
         elif tok == "enum":
             construct = _parseEnum(stream, startTok, extAttrs, pos)
         elif tok == "typedef":
@@ -1928,7 +1888,6 @@ def _parseTopLevel(stream: TokenStream) -> ast.Construct:
                     stream.pos,
                     nameTok=pos,
                     name=stripLeadingUnderscore(tok),
-                    keywordTok=kwPos,
                     implementsTok=rhsPos,
                     implements=stripLeadingUnderscore(texts[rhsPos]),
                     extendedAttributes=extAttrs,
@@ -1944,7 +1903,6 @@ def _parseTopLevel(stream: TokenStream) -> ast.Construct:
                     stream.pos,
                     nameTok=pos,
                     name=stripLeadingUnderscore(tok),
-                    keywordTok=kwPos,
                     includesTok=rhsPos,
                     includes=stripLeadingUnderscore(texts[rhsPos]),
                 )
@@ -1955,342 +1913,28 @@ def _parseTopLevel(stream: TokenStream) -> ast.Construct:
     return _parseSyntaxError(stream, None)
 
 
-def parseArgumentListText(argText: str) -> ast.ArgumentList | None:
+def parseConstructs(text: str, ui: IDLUIProtocol | None = None) -> list[ast.Construct]:
+    """Tokenize and parse `text` into a list of top-level WebIDL constructs."""
+    stream = TokenStream(text, ui)
+    constructs: list[ast.Construct] = []
+    while stream.pos < stream.n:
+        constructs.append(_parseTopLevel(stream))
+    return constructs
+
+
+def parseArgumentListText(argText: str, ui: IDLUIProtocol | None = None) -> ast.ArgumentList | None:
     """Try to parse `argText` as a non-empty WebIDL `ArgumentList` (used for method signature normalization)."""
     stripped = argText.strip()
     if not stripped or _BARE_ARG_NAMES_RE.match(stripped) is not None:
         return None
-    stream = TokenStream(argText)
+    stream = TokenStream(argText, ui)
     if stream.n == 0:
         return None
-    return _parseArgumentList(stream, None, allowEmpty=False)
-
-
-class IDLParser:
-    """Single-pass WebIDL parser with symbol table and indexed Bikeshed query helpers."""
-
-    __slots__ = (
-        "_constructsByName",
-        "_methodsByName",
-        "_typedMembersByFull",
-        "_typedMembersByNoFor",
-        "constructs",
-        "symbolTable",
-        "ui",
-    )
-
-    ui: IDLUIProtocol | None
-    symbolTable: dict[str, ast.Construct]
-    constructs: list[ast.Construct]
-    _constructsByName: dict[str, list[ast.Construct]]
-    _methodsByName: dict[str, list[ast.Construct]] | None
-    _typedMembersByFull: dict[tuple[str, str, str], list[ast.Attribute | ast.DictionaryMember]] | None
-    _typedMembersByNoFor: dict[tuple[str, str], list[ast.Attribute | ast.DictionaryMember]] | None
-
-    def __init__(
-        self,
-        text: str | None = None,
-        ui: IDLUIProtocol | None = None,
-        symbolTable: dict[str, ast.Construct] | None = None,
-    ) -> None:
-        self.ui = ui
-        self.symbolTable = symbolTable if symbolTable is not None else {}
-        self.constructs = []
-        self._constructsByName = {}
-        self._methodsByName = None
-        self._typedMembersByFull = None
-        self._typedMembersByNoFor = None
-        if text:
-            self.parse(text)
-
-    def reset(self) -> None:
-        """Clear all parsed constructs and query indices."""
-        self.constructs = []
-        self._constructsByName = {}
-        self._methodsByName = None
-        self._typedMembersByFull = None
-        self._typedMembersByNoFor = None
-
-    def parse(self, text: str, ui: IDLUIProtocol | None = None) -> list[ast.Construct]:
-        """Parse `text`, append constructs and register top-level symbols, and return the new constructs."""
-        activeUi = ui if ui is not None else self.ui
-        stream = TokenStream(text, activeUi)
-        startIdx = len(self.constructs)
-        constructsByName = self._constructsByName
-        while stream.pos < stream.n:
-            construct = _parseTopLevel(stream)
-            self.constructs.append(construct)
-            cname = construct.name
-            if cname:
-                bucket = constructsByName.get(cname)
-                if bucket is None:
-                    constructsByName[cname] = [construct]
-                else:
-                    bucket.append(construct)
-                if isinstance(
-                    construct,
-                    (ast.Interface, ast.Namespace, ast.Dictionary, ast.Enum, ast.Typedef, ast.Callback),
-                ):
-                    self.symbolTable[cname] = construct
-        self._methodsByName = None
-        self._typedMembersByFull = None
-        self._typedMembersByNoFor = None
-        return self.constructs[startIdx:]
-
-    def _getMethodsByName(self) -> dict[str, list[ast.Construct]]:
-        if self._methodsByName is None:
-            methodsByName: dict[str, list[ast.Construct]] = {}
-            for construct in self.constructs:
-                for member in construct:
-                    if member.idlType == "method" and member.name:
-                        bucket = methodsByName.get(member.name)
-                        if bucket is None:
-                            methodsByName[member.name] = [member]
-                        else:
-                            bucket.append(member)
-            self._methodsByName = methodsByName
-        return self._methodsByName
-
-    def _ensureTypedMemberIndex(self) -> None:
-        if self._typedMembersByFull is not None:
-            return
-        byFull: dict[tuple[str, str, str], list[ast.Attribute | ast.DictionaryMember]] = {}
-        byNoFor: dict[tuple[str, str], list[ast.Attribute | ast.DictionaryMember]] = {}
-        for construct in self.constructs:
-            for member in construct:
-                if isinstance(member, (ast.Attribute, ast.DictionaryMember)):
-                    refType = member.idlType
-                    mName = member.name
-                    noForKey = (refType, mName)
-                    bucket = byNoFor.get(noForKey)
-                    if bucket is None:
-                        byNoFor[noForKey] = [member]
-                    else:
-                        bucket.append(member)
-                    parentName = member.parent.fullName if member.parent is not None else None
-                    if parentName:
-                        fullKey = (refType, mName, parentName)
-                        fBucket = byFull.get(fullKey)
-                        if fBucket is None:
-                            byFull[fullKey] = [member]
-                        else:
-                            fBucket.append(member)
-        self._typedMembersByFull = byFull
-        self._typedMembersByNoFor = byNoFor
-
-    def findTypedMembers(
-        self,
-        refType: str,
-        memberName: str,
-        containerName: str | None = None,
-    ) -> list[ast.Attribute | ast.DictionaryMember]:
-        """Find all `Attribute` or `DictionaryMember` AST nodes matching `(refType, memberName[, containerName])`."""
-        self._ensureTypedMemberIndex()
-        if containerName is not None:
-            assert self._typedMembersByFull is not None
-            return self._typedMembersByFull.get((refType, memberName, containerName), [])
-        assert self._typedMembersByNoFor is not None
-        return self._typedMembersByNoFor.get((refType, memberName), [])
-
-    def __bool__(self) -> bool:
-        return bool(self.constructs)
-
-    def __len__(self) -> int:
-        return len(self.constructs)
-
-    def __iter__(self) -> t.Iterator[ast.Construct]:
-        return iter(self.constructs)
-
-    def find(self, name: str) -> ast.Construct | None:
-        """Find the last parsed construct, member, or argument matching `name`."""
-        if "(" in name:
-            match = _STRIP_PARENS_RE.match(name)
-            while match:
-                name = match.group(1) + match.group(2)
-                match = _STRIP_PARENS_RE.match(name)
-
-        path: list[str] | None = None
-        if "/" in name:
-            path = name.split("/")
-        elif "." in name:
-            path = name.split(".")
-
-        if path:
-            constructName = path[0]
-            memberName = path[1]
-            argName = path[2] if len(path) > 2 else memberName
-            for construct in reversed(self._constructsByName.get(constructName, ())):
-                for member in reversed(construct):
-                    if member.name == memberName:
-                        if len(path) > 2:
-                            arg = member.findArgument(argName)
-                            if arg is not None:
-                                return arg
-                        else:
-                            return member
-                if len(path) == 2:
-                    arg = construct.findArgument(argName, searchMembers=False)
-                    if arg is not None:
-                        return arg
-            return None
-
-        topMatches = self._constructsByName.get(name)
-        if topMatches:
-            return topMatches[-1]
-        for construct in reversed(self.constructs):
-            member = construct.findMember(name)
-            if member is not None:
-                return member
-        for construct in reversed(self.constructs):
-            arg = construct.findArgument(name)
-            if arg is not None:
-                return arg
+    args = _parseArgumentList(stream, None, allowEmpty=False)
+    if args is None:
         return None
-
-    def findAll(self, name: str) -> list[ast.Construct]:
-        """Find all constructs, members, or arguments matching `name`."""
-        if "(" in name:
-            match = _STRIP_PARENS_RE.match(name)
-            while match:
-                name = match.group(1) + match.group(2)
-                match = _STRIP_PARENS_RE.match(name)
-
-        path: list[str] | None = None
-        if "/" in name:
-            path = name.split("/")
-        elif "." in name:
-            path = name.split(".")
-
-        result: list[ast.Construct] = []
-        if path:
-            constructName = path[0]
-            memberName = path[1]
-            argName = path[2] if len(path) > 2 else memberName
-            for construct in self._constructsByName.get(constructName, ()):
-                for member in construct:
-                    if member.name == memberName:
-                        if len(path) > 2:
-                            arg = member.findArgument(argName)
-                            if arg is not None:
-                                result.append(arg)
-                        else:
-                            result.append(member)
-                if len(path) == 2:
-                    arg = construct.findArgument(argName, searchMembers=False)
-                    if arg is not None:
-                        result.append(arg)
-            return result
-
-        topMatches = self._constructsByName.get(name)
-        if topMatches:
-            result.extend(topMatches)
-        for construct in self.constructs:
-            result.extend(construct.findMembers(name))
-        for construct in self.constructs:
-            result.extend(construct.findArguments(name))
-        return result
-
-    def findMethods(self, methodText: str) -> list[ast.Construct]:
-        """Find all methods matching a WebIDL method specifier such as `Foo/bar(a, b)` or `bar()`."""
-        match = _FIND_METHOD_RE.match(methodText)
-        if not match:
-            return []
-        interfaceName, name, argText = match.groups()
-
-        emptyArgs = False
-        argumentNames: list[str] | None
-        if argText is not None:
-            parsedArgs = parseArgumentListText(argText)
-            if parsedArgs is not None:
-                argText = parsedArgs.argumentNames[0]
-            argumentNames = [arg.strip() for arg in argText.split(",") if arg.strip() != ""]
-            if not argumentNames:
-                emptyArgs = True
-        else:
-            argumentNames = None
-
-        if interfaceName:
-            for interface in self._constructsByName.get(interfaceName, ()):
-                methods = interface.findMethods(name, argumentNames)
-                if not methods and emptyArgs:
-                    methods = interface.findMethods(name)
-                if methods:
-                    methods.reverse()
-                    return methods
-            return []
-
-        candidates = self._getMethodsByName().get(name)
-        if not candidates:
-            return []
-        if argumentNames is None:
-            return list(reversed(candidates))
-        if not emptyArgs:
-            result = [m for m in candidates if m.matchesArgumentNames(argumentNames)]
-        else:
-            # `_getMethodsByName()` walks `self.constructs` in order, so all methods belonging
-            # to the same container object are contiguous in `candidates` (distinct `partial
-            # interface` blocks are separate container objects and intentionally form separate groups).
-            result = []
-            i = 0
-            n = len(candidates)
-            while i < n:
-                parent = candidates[i].parent
-                j = i + 1
-                while j < n and candidates[j].parent is parent:
-                    j += 1
-                group = candidates[i:j]
-                matched = [m for m in group if m.matchesArgumentNames(argumentNames)]
-                result.extend(matched or group)
-                i = j
-        if result:
-            result.reverse()
-            return result
-
-        # Fallback: matches widlparser behavior when `name` exists as a method even with mismatched args.
-        return [candidates[-1]]
-
-    def normalizedMethodNames(self, methodText: str, interfaceName: str | None = None) -> list[str]:
-        """Return all possible normalized linking names for a WebIDL method signature."""
-        argumentNames: list[str] | None
-        match = _METHOD_SIG_RE.match(methodText)
-        if match:
-            parsedArgs = parseArgumentListText(match.group(2))
-            if parsedArgs is not None:
-                prefix = match.group(1).strip()
-                return [f"{prefix}({argName})" for argName in parsedArgs.argumentNames]
-            name = match.group(1).strip() + match.group(3)
-            argumentNames = [arg.strip() for arg in match.group(2).split(",")]
-        else:
-            name = methodText
-            argumentNames = None
-
-        if interfaceName:
-            topMatches = self._constructsByName.get(interfaceName)
-            if topMatches:
-                for iface in reversed(topMatches):
-                    methods = iface.findMethods(name, argumentNames)
-                    if methods:
-                        return list(itertools.chain.from_iterable(m.methodNames for m in methods))
-            return [f"{name}({', '.join(argumentNames or [])})"]
-
-        candidates = self._getMethodsByName().get(name)
-        if candidates:
-            # Relies on `_getMethodsByName()` keeping each container's methods contiguous so
-            # we return all overloads from the first matching container object.
-            if argumentNames is None:
-                firstParent = candidates[0].parent
-                matched = [m for m in candidates if m.parent is firstParent]
-                return list(itertools.chain.from_iterable(m.methodNames for m in matched))
-            matchedParent: ast.Construct | None = None
-            matched = []
-            for cand in candidates:
-                if matchedParent is not None and cand.parent is not matchedParent:
-                    break
-                if cand.matchesArgumentNames(argumentNames):
-                    matchedParent = cand.parent
-                    matched.append(cand)
-            if matched:
-                return list(itertools.chain.from_iterable(m.methodNames for m in matched))
-            return candidates[-1].methodNames
-
-        return [f"{name}({', '.join(argumentNames or [])})"]
+    if stream.pos != stream.n:
+        trailing = stream.slice(stream.pos, stream.n)
+        stream.reportError(f'Unexpected trailing tokens in WebIDL argument list: "{trailing}"')
+        return None
+    return args

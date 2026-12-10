@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 import json
 from pathlib import Path
 
@@ -74,6 +73,7 @@ LANGUAGE_ALIASES: dict[str, str] = {
     "nu": "nushell",
     "peggy": "pegjs",
     "perl6": "raku",
+    "pot": "po",
     "protobuf": "proto",
     "py": "python",
     "ql": "codeql",
@@ -126,10 +126,12 @@ SUPPORTED_THEMES: frozenset[str] = frozenset(
 
 
 class HighlightGrammarManager:
-    def __init__(self) -> None:
+    def __init__(self, *, useConfig: bool = False) -> None:
+        self.useConfig: bool = useConfig
         self.grammars: dict[str, dict[str, t.Any]] = {}
         self.grammarPaths: dict[str, str] = {}
         self.scopes: dict[str, dict[str, t.Any]] = {}
+        self._configGrammars: set[str] | None = None
         self._builtins: set[str] | None = None
 
     @staticmethod
@@ -144,9 +146,19 @@ class HighlightGrammarManager:
         return LANGUAGE_ALIASES.get(lang, lang)
 
     @property
+    def configGrammars(self) -> set[str]:
+        if self._configGrammars is None:
+            if not self.useConfig:
+                self._configGrammars = set()
+            else:
+                grammars_dir = Path(config.configPath("grammars"))
+                self._configGrammars = {p.stem for p in grammars_dir.glob("*.json")} if grammars_dir.is_dir() else set()
+        return self._configGrammars
+
+    @property
     def builtins(self) -> set[str]:
         if self._builtins is None:
-            grammars_dir = Path(config.scriptPath("highlight/grammars"))
+            grammars_dir = Path(config.scriptPath("spec-data", "grammars"))
             if grammars_dir.is_dir():
                 self._builtins = {p.stem for p in grammars_dir.glob("*.json")}
             else:
@@ -160,6 +172,8 @@ class HighlightGrammarManager:
         if normalized in self.grammars:
             return True
         if normalized in self.grammarPaths:
+            return True
+        if normalized in self.configGrammars:
             return True
         if normalized in self.builtins:
             return True
@@ -204,11 +218,8 @@ class HighlightGrammarManager:
                 m.die(f"Couldn't read highlight grammar file at '{filePath}'.", el=el)
                 return
             grammar = parseGrammarText(input_content.content)
-            if not isinstance(grammar, dict):
-                m.die(f"Highlight grammar at '{filePath}' must be a JSON object.", el=el)
-                return
             self.addGrammar(lang, grammar)
-        except Exception as e:
+        except (OSError, ValueError) as e:
             m.die(f"Error loading highlight grammar from '{filePath}': {e}", el=el)
 
     def getGrammar(self, langOrScope: str, doc: t.SpecT | None = None) -> dict[str, t.Any] | None:
@@ -222,8 +233,20 @@ class HighlightGrammarManager:
                 return self.grammars[normalized]
         if langOrScope in self.scopes:
             return self.scopes[langOrScope]
+        if normalized and normalized in self.configGrammars:
+            grammar_path = Path(config.configPath("grammars", f"{normalized}.json"))
+            try:
+                grammar = parseGrammarText(grammar_path.read_text(encoding="utf-8"))
+                self.grammars[normalized] = grammar
+                scopeName = grammar.get("scopeName")
+                if isinstance(scopeName, str):
+                    self.scopes[scopeName] = grammar
+                return grammar
+            except (OSError, ValueError) as e:
+                m.die(f"Error loading config highlight grammar '{normalized}': {e}")
+                return None
         if normalized and normalized in self.builtins:
-            grammar_path = Path(config.scriptPath(f"highlight/grammars/{normalized}.json"))
+            grammar_path = Path(config.scriptPath("spec-data", "grammars", f"{normalized}.json"))
             try:
                 with grammar_path.open("r", encoding="utf-8") as fh:
                     grammar = json.load(fh)
@@ -233,7 +256,7 @@ class HighlightGrammarManager:
                     if isinstance(scopeName, str):
                         self.scopes[scopeName] = grammar
                     return grammar
-            except Exception as e:
+            except (OSError, json.JSONDecodeError) as e:
                 m.die(f"Error loading built-in grammar '{normalized}': {e}")
                 return None
         return None
@@ -294,39 +317,12 @@ class HighlightGrammarManager:
 
 
 def parseGrammarText(text: str) -> dict[str, t.Any]:
-    text = text.strip()
     try:
         res = json.loads(text)
-        if isinstance(res, dict):
-            return res
-    except json.JSONDecodeError:
-        pass
-
-    # Fallback for JS object literal or comments
-    # Strip comments and "export default"
-    lines = [line for line in text.splitlines() if not line.strip().startswith("//")]
-    cleaned = "\n".join(lines).strip()
-    if cleaned.startswith("export default"):
-        cleaned = cleaned[len("export default") :].strip()
-    if cleaned.endswith(";"):
-        cleaned = cleaned[:-1].strip()
-
-    try:
-        res = json.loads(cleaned)
-        if isinstance(res, dict):
-            return res
-    except json.JSONDecodeError:
-        pass
-
-    try:
-        # If it looks like a python/json dict with single quotes / true / false
-        # We can safely evaluate with ast.literal_eval if true/false/null are mapped
-        eval_text = cleaned.replace("true", "True").replace("false", "False").replace("null", "None")
-        res = ast.literal_eval(eval_text)
-        if isinstance(res, dict):
-            return res
-    except Exception:
-        pass
-
-    msg = "Could not parse grammar content as JSON"
-    raise ValueError(msg)
+    except json.JSONDecodeError as e:
+        msg = f"Highlight grammar must be valid JSON: {e}"
+        raise ValueError(msg) from e
+    if not isinstance(res, dict):
+        msg = f"Highlight grammar must be a JSON object, got {type(res).__name__}."
+        raise ValueError(msg)
+    return res

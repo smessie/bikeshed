@@ -1,18 +1,19 @@
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import difflib
 import enum
-import http.client
 import io
 import os
 import re
+import subprocess
+import sys
+import tempfile
 import time
 import unittest
 
 import kdl
-from alive_progress import alive_bar, alive_it
+from alive_progress import alive_bar
 
 from . import config, metadata, retrieve, t
 from . import messages as m
@@ -56,11 +57,11 @@ class TestMetadata:
     @staticmethod
     def fromKdlStr(data: str) -> TestMetadata:
         self = TestMetadata()
-        kdlDoc = kdl.parse(data)
+        kdlDoc = kdl.parse(data, kdl.ParseConfig(version=2))
         for node in kdlDoc.getAll("network-tests"):
             for child in node.nodes:
-                if child.name == "-" and child.args:
-                    self.networkTests.append(str(child.args[0]).strip("/"))
+                if child.name == "-" and (arg := child.getEntry(0, None)) is not None:
+                    self.networkTests.append(str(arg).strip("/"))
                 else:
                     self.networkTests.append(child.name.strip("/"))
         return self
@@ -104,7 +105,7 @@ class TestFilter:
         patterns = getattr(options, "filters", None) or None
         groups: TestGroup = getattr(options, "groups", TestGroup.NONE) or TestGroup.NONE
         if not groups:
-            if options.rebase:
+            if options.rebase or getattr(options, "binary", None):
                 groups = TestGroup.SPECS
             elif patterns:
                 groups = TestGroup.ALL
@@ -122,7 +123,7 @@ def testPaths(filters: TestFilter) -> list[str]:
     testMd = TestMetadata.fromTestDir(testDir)
     tests = list(sortTests(findTestFiles(filters), testDir=testDir))
     if any(testMd.isNetworkTest(testNameForPath(p, testDir)) for p in tests):
-        if not probablyHaveInternet():
+        if not retrieve.probablyHaveInternet():
             m.warn("Can't immediately see the internet, so skipping network-tests.")
             tests = [p for p in tests if not testMd.isNetworkTest(testNameForPath(p, testDir))]
     return tests
@@ -257,6 +258,9 @@ def discoverUnitTests(filters: TestFilter) -> list[unittest.TestCase] | None:
     unitDir = os.path.join(filters.resolvedTestDir, "unit")
     if not os.path.isdir(unitDir):
         return None
+    repoRoot = os.path.dirname(os.path.abspath(filters.resolvedTestDir))
+    if repoRoot not in sys.path:
+        sys.path.insert(0, repoRoot)
     loader = unittest.TestLoader()
     discovered = loader.discover(start_dir=unitDir, top_level_dir=unitDir)
     tests = list(_iterUnitTests(discovered))
@@ -283,15 +287,13 @@ def runUnitTests(filters: TestFilter, profile: bool = False) -> UnitTestResult:
     suite = unittest.TestSuite(tests)
     buf = io.StringIO()
     start = time.perf_counter()
-    with alive_bar(len(tests), dual_line=True, length=20) as progress:
+    with alive_bar(len(tests), dual_line=True, length=20, file=sys.stdout, theme=m.progressTheme()) as progress:
 
         def onStart(test: unittest.TestCase) -> None:
-            with contextlib.suppress(UnicodeEncodeError):
-                progress.text(test.id())
+            progress.text(test.id())
 
         def onStop(_test: unittest.TestCase) -> None:
-            with contextlib.suppress(UnicodeEncodeError):
-                progress()  # pylint: disable=not-callable
+            progress()
 
         runner = ProgressTestRunner(stream=buf, verbosity=1, onStart=onStart, onStop=onStop)
         with m.newMessageState(
@@ -325,8 +327,11 @@ def runUnitTests(filters: TestFilter, profile: bool = False) -> UnitTestResult:
 
 def run(
     filters: TestFilter,
-    md: t.MetadataManager | None = None,
+    md: t.MetadataLayer | None = None,
     profile: bool = False,
+    *,
+    binary: str | None = None,
+    extraArgs: t.Sequence[str] = (),
 ) -> bool:
     runUnit = TestGroup.UNIT in filters.groups
     runSpecs = bool(filters.groups & TestGroup.SPECS)
@@ -346,39 +351,41 @@ def run(
     total = 0
     fails = []
     times: list[TestTiming] = []
-    pathProgress = alive_it(paths, dual_line=True, length=20)
-    try:
-        for path in pathProgress:
+    with alive_bar(len(paths), dual_line=True, length=20, file=sys.stdout, theme=m.progressTheme()) as progress:
+        for path in paths:
             testName = testNameForPath(path, testDir)
-            pathProgress.text(testName)  # type: ignore
-            total += 1
-            start = time.perf_counter()
-            consoleFh = io.StringIO()
-            with m.newMessageState(fh=consoleFh, printMode="plain") as _:
-                doc = processTest(path, md)
-                testConsole = consoleFh.getvalue()
-            with doc:
-                testOutput = doc.serialize()
-            times.append(TestTiming(time.perf_counter() - start, testName))
-            if testOutput is None:
-                m.p(m.printColor("Serialization failed.", color="red"))
-                fails.append(testName)
-                continue
-            with open(replaceExtension(path, ".html"), "r", encoding="utf-8") as golden:
-                goldenOutput = golden.read()
-            with open(replaceExtension(path, ".console.txt"), "r", encoding="utf-8") as golden:
-                goldenConsole = golden.read()
-            if compare(testOutput, goldenOutput, path=path) and compare(testConsole, goldenConsole, path=path):
-                numPassed += 1
-            else:
-                fails.append(testName)
-    except UnicodeEncodeError:
-        # On Windows, the alive_it() library throws this error
-        # *sometimes*. Can't figure out wth is going on.
-        pass
-    except Exception as e:
-        print(f"Python threw an error when running '{testName}':\n{e}")  # noqa: T201
-        raise e
+            progress.text(testName)
+            try:
+                total += 1
+                start = time.perf_counter()
+                if binary is not None:
+                    testOutput, testConsole = processTestBinary(binary, path, extraArgs)
+                else:
+                    consoleFh = io.StringIO()
+                    with m.newMessageState(fh=consoleFh, printMode="plain") as _:
+                        doc = processTest(path, md)
+                        testConsole = consoleFh.getvalue()
+                    with doc:
+                        testOutput = doc.serialize()
+                    if testOutput is None:
+                        m.p(m.printColor("Serialization failed.", color="red"))
+                times.append(TestTiming(time.perf_counter() - start, testName))
+                if testOutput is None:
+                    fails.append(testName)
+                    continue
+                with open(replaceExtension(path, ".html"), "r", encoding="utf-8") as golden:
+                    goldenOutput = golden.read()
+                with open(replaceExtension(path, ".console.txt"), "r", encoding="utf-8") as golden:
+                    goldenConsole = golden.read()
+                if compare(testOutput, goldenOutput, path=path) and compare(testConsole, goldenConsole, path=path):
+                    numPassed += 1
+                else:
+                    fails.append(testName)
+            except Exception as e:
+                print(f"Python threw an error when running '{testName}':\n{e}")  # noqa: T201
+                raise e
+            finally:
+                progress()
     if profile:
         printProfile(times)
     if numPassed == total:
@@ -396,7 +403,7 @@ def run(
 
 def rebase(
     filters: TestFilter,
-    md: t.MetadataManager | None = None,
+    md: t.MetadataLayer | None = None,
     profile: bool = False,
 ) -> bool:
     testDir = filters.resolvedTestDir
@@ -405,20 +412,22 @@ def rebase(
         m.p("No tests were found.")
         return True
     times: list[TestTiming] = []
-    pathProgress = alive_it(paths, dual_line=True, length=20)
-    try:
-        for path in pathProgress:
+    with alive_bar(len(paths), dual_line=True, length=20, file=sys.stdout, theme=m.progressTheme()) as progress:
+        for path in paths:
             testName = testNameForPath(path, testDir)
-            pathProgress.text(testName)  # type: ignore
-            start = time.perf_counter()
-            with m.newMessageState(fh=replaceExtension(path, ".console.txt"), printMode="plain") as _:
-                doc = processTest(path, md)
-            with doc, m.messagesSilent() as _:
-                doc.finish(newline="\n")
-            times.append(TestTiming(time.perf_counter() - start, testName))
-    except Exception as e:
-        print(f"Python threw an error when running '{testName}':\n{e}")  # noqa: T201
-        raise e
+            progress.text(testName)
+            try:
+                start = time.perf_counter()
+                with m.newMessageState(fh=replaceExtension(path, ".console.txt"), printMode="plain") as _:
+                    doc = processTest(path, md)
+                with doc, m.messagesSilent() as _:
+                    doc.finish(newline="\n")
+                times.append(TestTiming(time.perf_counter() - start, testName))
+            except Exception as e:
+                print(f"Python threw an error when running '{testName}':\n{e}")  # noqa: T201
+                raise e
+            finally:
+                progress()
     if profile:
         printProfile(times)
     return True
@@ -429,17 +438,42 @@ def printProfile(times: list[TestTiming]) -> None:
         m.p(f"{timing.elapsed:6.3f}s\t{timing.testName}")
 
 
+def processTestBinary(
+    binary: str,
+    path: str,
+    extraArgs: t.Sequence[str] = (),
+) -> tuple[str | None, str]:
+    """Run an external Bikeshed-compatible binary in testing mode and return `(html, console)`."""
+    with tempfile.TemporaryDirectory(prefix="bikeshed-test-") as tmpDir:
+        outPath = os.path.join(tmpDir, "out.html")
+        cmd = [binary, "--no-update", "--print=plain", "spec", "--testing", *extraArgs, path, outPath]
+        proc = subprocess.run(cmd, capture_output=True, check=False)  # noqa: S603
+        stdout = proc.stdout.decode("utf-8", errors="replace")
+        if proc.returncode != 0:
+            detail = proc.stderr.decode("utf-8", errors="replace").strip() or stdout.strip()
+            msg = f"Binary exited with status {proc.returncode} for '{path}'."
+            if detail:
+                msg += f"\n{detail}"
+            m.p(m.printColor(msg, color="red"))
+            return None, ""
+        if not os.path.isfile(outPath):
+            m.p(m.printColor(f"Binary did not write output file for '{path}'.", color="red"))
+            return None, ""
+        with open(outPath, encoding="utf-8", newline="") as fh:
+            return fh.read(), stdout
+
+
 def processTest(
     path: str,
-    md: metadata.MetadataManager | None = None,
+    md: metadata.MetadataLayer | None = None,
     fileRequester: t.DataFileRequester = retrieve.DataFileRequester(fileType="readonly"),
 ) -> t.SpecT:
     try:
         doc = None
         doc = Spec(inputFilename=path, fileRequester=fileRequester, testing=True)
         if md is not None:
-            doc.mdCommandLine = metadata.join(md)
-        addTestMetadata(doc)
+            doc.mdCommandLine = metadata.merge(md)
+        doc.applyTestMetadata()
         doc.preprocess()
     except Exception as e:
         if doc is not None:
@@ -465,28 +499,7 @@ def compare(suspect: str, golden: str, path: str) -> bool:
     return False
 
 
-def addTestMetadata(doc: t.SpecT) -> None:
-    assert doc.mdBaseline is not None
-    assert doc.mdCommandLine is not None
-    doc.mdBaseline.addData("Boilerplate", "omit feedback-header, omit generator, omit document-revision")
-    doc.mdBaseline.addData("Repository", "test/test")
-    doc.mdBaseline.addData("Date", "1970-01-01")
-    if "Inline Github Issues" not in doc.mdCommandLine.manuallySetKeys:
-        doc.mdCommandLine.addData("Inline Github Issues", "no")
-
-
 def replaceExtension(path: str, newExt: str) -> str:
     assert newExt[0] == "."
     trunk = os.path.splitext(path)[0]
     return f"{trunk}{newExt}"
-
-
-def probablyHaveInternet() -> bool:
-    conn = http.client.HTTPSConnection("8.8.8.8", timeout=1)
-    try:
-        conn.request("HEAD", "/")
-        return True
-    except Exception:
-        return False
-    finally:
-        conn.close()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import time
 
 from .. import messages, t
@@ -121,7 +122,6 @@ def simplifyText(text: str) -> str:
 
 
 _WS_RE = re.compile(r"\s+")
-_FOR_SPLIT_RE = re.compile(r",(?![^()]*\))")
 
 
 @t.overload
@@ -141,7 +141,7 @@ def splitForValues(forValues: str | None) -> list[str] | None:
     if forValues is None:
         return None
     # Fast path for the common case (a single normalized ASCII `for` value like "Window" or "color"):
-    # avoids regex substitution (`_WS_RE`) and splitting (`_FOR_SPLIT_RE`) on every autolink/dfn.
+    # avoids regex substitution (`_WS_RE`) and splitting on every autolink/dfn.
     if (
         forValues
         and "," not in forValues
@@ -161,14 +161,94 @@ def splitForValues(forValues: str | None) -> list[str] | None:
         return []
     if "," not in forValues:
         return [forValues]
-    return [val for value in _FOR_SPLIT_RE.split(forValues) if (val := value.strip())]
+    if "(" not in forValues:
+        return [val for value in forValues.split(",") if (val := value.strip())]
+    parts: list[str] = []
+    start = 0
+    parenDepth = 0
+    for idx, ch in enumerate(forValues):
+        if ch == "(":
+            parenDepth += 1
+        elif ch == ")" and parenDepth > 0:
+            parenDepth -= 1
+        elif ch == "," and parenDepth == 0:
+            if val := forValues[start:idx].strip():
+                parts.append(val)
+            start = idx + 1
+    if val := forValues[start:].strip():
+        parts.append(val)
+    return parts
 
 
 SCRIPT_PATH_BASE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+# Bump whenever the spec-data wire/on-disk schema changes incompatibly.
+DATA_FORMAT_VERSION: t.Final[int] = 2
 
 
 def scriptPath(*pathSegs: str) -> str:
     return os.path.join(SCRIPT_PATH_BASE, *pathSegs)
+
+
+def _envAbsDir(envVar: str, *fallbackRel: str) -> str:
+    override = os.environ.get(envVar)
+    if override and os.path.isabs(override) and (sys.platform != "win32" or bool(os.path.splitdrive(override)[0])):
+        return override
+    return os.path.join(os.path.expanduser("~"), *fallbackRel)
+
+
+def dataPath(*pathSegs: str) -> str:
+    """Return a path inside Bikeshed's writable per-user spec-data directory."""
+    override = os.environ.get("BIKESHED_DATA_DIR")
+    versionDir = f"v{DATA_FORMAT_VERSION}"
+    if override:
+        base = os.path.abspath(os.path.expanduser(override))
+    elif sys.platform == "win32":
+        base = os.path.join(_envAbsDir("LOCALAPPDATA", "AppData", "Local"), "bikeshed", "spec-data", versionDir)
+    elif sys.platform == "darwin":
+        base = os.path.join(
+            os.path.expanduser("~"),
+            "Library",
+            "Application Support",
+            "bikeshed",
+            "spec-data",
+            versionDir,
+        )
+    else:
+        base = os.path.join(_envAbsDir("XDG_DATA_HOME", ".local", "share"), "bikeshed", "spec-data", versionDir)
+    return os.path.join(base, *pathSegs)
+
+
+def readonlyDataPath(*pathSegs: str) -> str:
+    """Return a path inside the read-only baseline spec-data bundled with Bikeshed."""
+    return scriptPath("spec-data", "readonly", *pathSegs)
+
+
+def cachePath(*pathSegs: str) -> str:
+    """Return a path inside Bikeshed's writable per-user cache directory."""
+    override = os.environ.get("BIKESHED_CACHE_DIR")
+    if override:
+        base = os.path.abspath(os.path.expanduser(override))
+    elif sys.platform == "win32":
+        base = os.path.join(_envAbsDir("LOCALAPPDATA", "AppData", "Local"), "bikeshed", "Cache")
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Caches", "bikeshed")
+    else:
+        base = os.path.join(_envAbsDir("XDG_CACHE_HOME", ".cache"), "bikeshed")
+    return os.path.join(base, *pathSegs)
+
+
+def configPath(*pathSegs: str) -> str:
+    """Return a path inside Bikeshed's per-user configuration directory."""
+    override = os.environ.get("BIKESHED_CONFIG_DIR")
+    if override:
+        base = os.path.abspath(os.path.expanduser(override))
+    elif sys.platform == "win32":
+        base = os.path.join(_envAbsDir("APPDATA", "AppData", "Roaming"), "bikeshed")
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "bikeshed")
+    else:
+        base = os.path.join(_envAbsDir("XDG_CONFIG_HOME", ".config"), "bikeshed")
+    return os.path.join(base, *pathSegs)
 
 
 def docPath(doc: t.SpecT, *pathSegs: str) -> str | None:

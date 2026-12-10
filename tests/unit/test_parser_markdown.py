@@ -11,6 +11,7 @@ from bikeshed.h.parser.main import initialDocumentParse, nodesFromHtml, strFromN
 from bikeshed.h.parser.stream import ParseConfig
 from bikeshed.h.parser.treebuilder import buildDocument
 from bikeshed.h.tree import Element
+from tests.unit.dom_selectors import find
 
 
 def _parseMd(
@@ -462,17 +463,17 @@ class TestMarkdownHeadingsListsAndIndents(unittest.TestCase):
         )
         body, console = _parseMd(validSrc)
         self.assertEqual(console, "")
-        wrapUl = h.find("ul.wrap-ul", body)
+        wrapUl = find("ul.wrap-ul", body)
         assert wrapUl is not None
         self.assertEqual(len(wrapUl.elementChildren()), 2)
-        wrapOl = h.find("ol.wrap-ol", body)
+        wrapOl = find("ol.wrap-ol", body)
         assert wrapOl is not None
         self.assertEqual(wrapOl.get("start"), "5")
         self.assertEqual(len(wrapOl.elementChildren()), 2)
-        wrapDl = h.find("dl.wrap-dl", body)
+        wrapDl = find("dl.wrap-dl", body)
         assert wrapDl is not None
         self.assertEqual([c.tag for c in wrapDl.elementChildren()], ["dt", "dd", "div"])
-        mixedUl = h.find("ul.mixed-ul", body)
+        mixedUl = find("ul.mixed-ul", body)
         assert mixedUl is not None
         self.assertEqual(len(mixedUl.elementChildren()), 4)
 
@@ -514,6 +515,122 @@ class TestMarkdownHeadingsListsAndIndents(unittest.TestCase):
             "Saw a <ul> that's a direct child of a <dl>'s <div>",
         ]:
             self.assertIn(expected, badConsole)
+
+    def test_mixed_html_list_item_same_line_close_and_trailing_content(self) -> None:
+        src = textwrap.dedent(
+            """\
+            * a1
+            <li>b1</li><div id=d1>
+            after line 1
+            </div>
+
+            * a2
+            <li>b2
+            </li><div id=d2>
+            after line 2
+            </div>
+
+            <section id=s1>
+            * a3
+            <li>b3</li></section>
+
+            <section id=s2>
+            * a4
+            <li>b4
+            </li></section>
+
+            * a5
+            <li>b5</li><li>c5</li>
+            * d5
+
+            ---
+
+            * a6
+            <li>b6</li> <!-- mid --> <li>c6</li><!-- eol -->
+            * d6
+
+            : t1
+            :: dd1
+            <dt>t2</dt><dd>
+            dd2
+            </dd>
+            : t3
+            :: dd3
+
+            * outer 1
+                * inner 1
+                <li>inner 2</li><div id=d3>
+                after inner
+                </div>
+            * outer 2
+
+            ---
+
+            * a7
+            <li>b7</li> trailing
+            """,
+        )
+        body, console = _parseMd(src)
+        self.assertEqual(console, "")
+
+        # Non-item <div> after </li> closes the synthetic <ul> first (both line-1 and line-2 closes).
+        for divId, expectedText in (("d1", "after line 1"), ("d2", "after line 2")):
+            div = find(f"#{divId}", body)
+            assert div is not None
+            self.assertIs(div.parent, body)
+            self.assertEqual(div.textContent().strip(), expectedText)
+
+        # Enclosing </section> on the same line as </li> closes <ul> inside <section> cleanly.
+        for secId in ("s1", "s2"):
+            sec = find(f"#{secId}", body)
+            assert sec is not None
+            secKids = sec.elementChildren()
+            self.assertEqual([el.tag for el in secKids], ["ul"])
+            self.assertEqual(len(h.findByTag(secKids[0], "li")), 2)
+
+        # Same-line sibling HTML items and comments stay in the same synthetic list.
+        topUls = [el for el in body.elementChildren() if el.tag == "ul"]
+        # topUls: [a1/b1, a2/b2, a5..d5, a6..d6, outer1/outer2, a7/b7]
+        self.assertEqual(len(topUls), 6)
+        self.assertEqual([li.textContent().strip() for li in topUls[2].elementChildren()], ["a5", "b5", "c5", "d5"])
+        self.assertEqual([li.textContent().strip() for li in topUls[3].elementChildren()], ["a6", "b6", "c6", "d6"])
+
+        dl = h.findFirstByTag(body, "dl")
+        assert dl is not None
+        self.assertEqual(
+            [(el.tag, el.textContent().strip()) for el in dl.elementChildren()],
+            [("dt", "t1"), ("dd", "dd1"), ("dt", "t2"), ("dd", "dd2"), ("dt", "t3"), ("dd", "dd3")],
+        )
+
+        # Nested list: <div id=d3> exits inner <ul> and stays a direct child of outer <li>.
+        d3 = find("#d3", body)
+        assert d3 is not None
+        assert d3.parent is not None
+        self.assertEqual(d3.parent.tag, "li")
+        self.assertEqual([el.tag for el in d3.parent.elementChildren()], ["p", "ul", "div"])
+        self.assertEqual(d3.textContent().strip(), "after inner")
+
+        # Trailing text after </li> lands outside <ul> rather than leaking inside it.
+        self.assertEqual([li.textContent().strip() for li in topUls[5].elementChildren()], ["a7", "b7"])
+        self.assertIn("trailing", body.textContent())
+        self.assertNotIn("trailing", topUls[5].textContent())
+
+    def test_unclosed_list_item_auto_closable_children(self) -> None:
+        src = textwrap.dedent(
+            """\
+            * <table><tbody><td>cell
+            * <table><caption>title
+            * <ul><li>nested
+            * <table><div><td>misnested
+            """,
+        )
+        _, console = _parseMd(src)
+        lines = [line for line in console.splitlines() if "still open at the end of the markdown" in line]
+        self.assertEqual(len(lines), 4)
+        self.assertIn("LINE 1:3: <table> element was still open", lines[0])
+        self.assertIn("LINE 2:3: <table> element was still open", lines[1])
+        self.assertIn("LINE 3:3: <ul> element was still open", lines[2])
+        self.assertIn("LINE 4:3: 3 elements were still open", lines[3])
 
 
 class TestMarkdownCodeCommentsAndEscapes(unittest.TestCase):
@@ -581,6 +698,81 @@ class TestMarkdownCodeCommentsAndEscapes(unittest.TestCase):
                 "four-tick fence with ``` inside",
             ],
         )
+
+    def test_closing_fence_rejects_trailing_text_per_commonmark(self) -> None:
+        src = textwrap.dedent(
+            """\
+            ```
+            ```foo
+            ````bar
+            ```   \t
+
+            ~~~
+            ~~~baz
+            ~~~\x20\x20
+
+            > ```
+            > ```not-closing
+            > ``` \t
+
+            After paragraph.
+            """,
+        )
+        body, console = _parseMd(src)
+        self.assertEqual(console, "")
+        pres = [el.textContent().strip() for el in h.findByTag(body, "pre")]
+        self.assertEqual(
+            pres,
+            [
+                "```foo\n````bar",
+                "~~~baz",
+                "```not-closing",
+            ],
+        )
+        bq = h.findFirstByTag(body, "blockquote")
+        assert bq is not None
+        bqPres = h.findByTag(bq, "pre")
+        self.assertEqual(len(bqPres), 1)
+        self.assertEqual(bqPres[0].textContent().strip(), "```not-closing")
+        ps = [p.textContent().strip() for p in h.findByTag(body, "p")]
+        self.assertEqual(ps, ["After paragraph."])
+
+    def test_inline_code_spans_and_prod_preserve_opacity(self) -> None:
+        src = textwrap.dedent(
+            """\
+            `it's` and ``don't`` and `foo`'s and <<it's>>
+
+            [`it's`](https://example.com) and [`foo`'s](https://example.com)
+
+            [=foo|`it's`=] and [=foo|`foo`'s=]
+
+            * `list's` and `item`'s
+
+            <pre class=prod><<it's>> and 'don't'</pre>
+
+            <xmp class=prod><'it's'> | 'don't'</xmp>
+
+            ```prod
+            <'it's'> | 'don't'
+            ```
+            """,
+        )
+        body, console = _parseMd(src, css=True)
+        self.assertEqual(console, "")
+        codes = [el.textContent() for el in h.findByTag(body, "code")]
+        self.assertEqual(codes, ["it's", "don't", "foo", "it's", "foo", "it's", "foo", "list's", "item"])
+        ps = [p.textContent().strip() for p in h.findByTag(body, "p")]
+        self.assertEqual(
+            ps,
+            [
+                "it's and don't and foo’s and <it's>",
+                "it's and foo’s",
+                "it's and foo’s",
+                "list's and item’s",
+            ],
+        )
+        pres = [el.textContent().strip() for el in h.findByTag(body, "pre")]
+        self.assertEqual(pres, ["<it's> and 'don't'", "<'it's'> | 'don't'", "<'it's'> | 'don't'"])
 
     def test_html_comments_stripped_without_breaking_paragraphs(self) -> None:
         src = textwrap.dedent(
@@ -672,7 +864,7 @@ class TestMarkdownEmphasis(unittest.TestCase):
         )
         body, console = _parseMd(
             src,
-            macros={"emph-macro": "*from macro*", "plain-macro": "plain"},
+            macros={"EMPH-MACRO": "*from macro*", "PLAIN-MACRO": "plain"},
         )
         self.assertEqual(console, "")
         byLabel = {}

@@ -1,19 +1,16 @@
+"""Command-line argument parser builder (`createParser`) for Bikeshed."""
+
 from __future__ import annotations
 
 import argparse
-import os
-import sys
 
-from . import config, constants
-from . import messages as m
-from .update.mode import UpdateMode
+from .. import config
+from .. import messages as m
+from ..update.mode import UpdateMode
 
 
-def main() -> None:
-    # Hack around argparse's lack of optional subparsers
-    if len(sys.argv) == 1:
-        sys.argv.append("spec")
-
+def _readVersion() -> tuple[str, str]:
+    """Read Bikeshed's semver (plus optional dev suffix) for `--version` and help descriptions."""
     try:
         with open(config.scriptPath("semver.txt"), encoding="utf-8") as fh:
             semver = fh.read().strip()
@@ -23,10 +20,14 @@ def main() -> None:
                 semver += "-" + devSegment
         except FileNotFoundError:
             pass
-        semverText = f"Bikeshed v{semver}: "
+        return semver, f"Bikeshed v{semver}: "
     except FileNotFoundError:
-        semver = "???"
-        semverText = ""
+        return "???", ""
+
+
+def createParser() -> argparse.ArgumentParser:
+    """Build and return Bikeshed's top-level `ArgumentParser` and all subcommand parsers."""
+    semver, semverText = _readVersion()
 
     argparser = argparse.ArgumentParser(description=f"{semverText}Processes spec source files into valid HTML.")
     argparser.add_argument("--version", action="version", version=semver)
@@ -94,16 +95,16 @@ def main() -> None:
         help="Skips checking if your data files are up-to-date.",
     )
     argparser.add_argument(
+        "--no-config",
+        dest="noConfig",
+        action="store_true",
+        help="Ignores Bikeshed's per-user configuration directory (override location with the BIKESHED_CONFIG_DIR environment variable).",
+    )
+    argparser.add_argument(
         "--allow-nonlocal-files",
         dest="allowNonlocalFiles",
         action="store_true",
         help="Allows Bikeshed to see/include files from folders higher than the one your source document is in.",
-    )
-    argparser.add_argument(
-        "--allow-execute",
-        dest="allowExecute",
-        action="store_true",
-        help="Allow some features to execute arbitrary code from outside the Bikeshed codebase.",
     )
 
     subparsers = argparser.add_subparsers(title="Subcommands", dest="subparserName")
@@ -152,6 +153,12 @@ def main() -> None:
         dest="lineNumbers",
         action="store_true",
         help="Hacky support for outputting line numbers on all error messages. Disables output, as this is hacky and might mess up your source.",
+    )
+    specParser.add_argument(
+        "--testing",
+        dest="testing",
+        action="store_true",
+        help="Run in deterministic golden-test mode (readonly spec-data, test metadata defaults, pinned `Date: now`, and raw plain diagnostics without summary output).",
     )
 
     echidnaParser = subparsers.add_parser(
@@ -267,7 +274,7 @@ def main() -> None:
 
     updateParser = subparsers.add_parser(
         "update",
-        help="Update supporting files (those in /spec-data).",
+        help="Update supporting spec-data files in Bikeshed's data directory (override with the BIKESHED_DATA_DIR environment variable).",
         epilog="If no options are specified, everything is downloaded.",
     )
     updateModeGroup = updateParser.add_mutually_exclusive_group()
@@ -339,12 +346,6 @@ def main() -> None:
         dest="printExports",
         action="store_true",
         help="Prints those terms that will be exported for cross-ref purposes.",
-    )
-    debugCommands.add_argument("--print", dest="code", help="Runs the specified code and prints it.")
-    debugCommands.add_argument(
-        "--print-json",
-        dest="jsonCode",
-        help="Runs the specified code and prints it as formatted JSON.",
     )
     debugCommands.add_argument(
         "--refresh-data",
@@ -452,6 +453,13 @@ def main() -> None:
         dest="testDir",
         default=None,
         help="Path to the tests directory. (Not needed if testing from an editable install.)",
+    )
+    testParser.add_argument(
+        "--binary",
+        dest="binary",
+        default=None,
+        metavar="PATH",
+        help="Run spec golden tests black-box against an external Bikeshed-compatible executable (invoked as `<binary> --no-update --print=plain spec --testing [extras...] <infile> <outfile>`).",
     )
 
     profileParser = subparsers.add_parser(
@@ -612,6 +620,35 @@ def main() -> None:
     )
     templateParser.add_argument("outfile", nargs="?", default=None, help="Path to the output file.")
 
+    translateParser = subparsers.add_parser(
+        "translate",
+        help="Extract, initialize, merge, or compile GNU gettext translation catalogs.",
+        epilog="If no options are specified, extracts messages.pot, merges existing .po catalogs, and compiles .mo files.",
+    )
+    translateParser.add_argument(
+        "--extract",
+        action="store_true",
+        help="Extract translatable Python strings into bikeshed/translate/messages.pot via xgettext.",
+    )
+    translateParser.add_argument(
+        "--init",
+        dest="initLang",
+        default=None,
+        metavar="LANG",
+        help="Initialize a new locale .po catalog (e.g. 'ja' or 'zh-Hans') via msginit.",
+    )
+    translateParser.add_argument(
+        "--merge",
+        action="store_true",
+        help="Merge updated messages.pot strings into existing locale .po catalogs via msgmerge.",
+    )
+    translateParser.add_argument(
+        "--compile",
+        dest="compileMo",
+        action="store_true",
+        help="Compile existing locale .po catalogs into binary .mo files via msgfmt.",
+    )
+
     wptParser = subparsers.add_parser("wpt", help="Tools for writing Web Platform Tests.")
     wptParser.add_argument(
         "--template",
@@ -621,350 +658,4 @@ def main() -> None:
     )
     wptParser.add_argument("outfile", nargs="?", default=None, help="Path to the output file.")
 
-    options, extras = argparser.parse_known_args()
-
-    if options.silent:
-        m.state.printOn = "nothing"
-        m.state.silent = True
-    else:
-        m.state.printOn = m.MessagesState.categoryName(options.quiet)
-    if options.errorLevel is not None:
-        m.state.dieOn = options.errorLevel
-    m.state.dieWhen = options.errorTiming
-    m.state.asciiOnly = options.asciiOnly
-    if options.printMode is None:
-        if "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb":
-            m.state.printMode = "plain"
-        else:
-            m.state.printMode = "console"
-    else:
-        m.state.printMode = options.printMode
-    constants.dryRun = options.dryRun
-    constants.chroot = not options.allowNonlocalFiles
-    constants.executeCode = options.allowExecute
-
-    m.printOpener()
-
-    if options.subparserName in ("spec", "echidna", "watch", "serve", "refs"):
-        from . import update
-
-        updateMode = UpdateMode.NONE if options.skipUpdate else UpdateMode.BOTH
-        update.fixupDataFiles(updateMode=updateMode)
-    if options.subparserName == "update":
-        handleUpdate(options)
-    elif options.subparserName == "spec":
-        handleSpec(options, extras)
-    elif options.subparserName == "echidna":
-        handleEchidna(options, extras)
-    elif options.subparserName == "watch":
-        handleWatch(options, extras)
-    elif options.subparserName == "serve":
-        handleServe(options, extras)
-    elif options.subparserName == "debug":
-        handleDebug(options, extras)
-    elif options.subparserName == "refs":
-        handleRefs(options, extras)
-    elif options.subparserName == "issues-list":
-        handleIssuesList(options)
-    elif options.subparserName == "source":
-        handleSource(options)
-    elif options.subparserName == "outline":
-        handleOutline(options)
-    elif options.subparserName == "test":
-        handleTest(options, extras)
-    elif options.subparserName == "profile":
-        handleProfile(options, extras)
-    elif options.subparserName == "template":
-        handleTemplate(options)
-    elif options.subparserName == "wpt":
-        handleWpt(options)
-
-    m.printCloser()
-
-
-def handleUpdate(options: argparse.Namespace) -> None:
-    from . import update
-
-    update.update(
-        anchors=options.anchors,
-        backrefs=options.backrefs,
-        biblio=options.biblio,
-        boilerplate=options.boilerplate,
-        caniuse=options.caniuse,
-        mdn=options.mdn,
-        linkDefaults=options.linkDefaults,
-        languages=options.languages,
-        wpt=options.wpt,
-        dryRun=constants.dryRun,
-        updateMode=options.updateMode,
-    )
-
-
-def handleSpec(options: argparse.Namespace, extras: list[str]) -> None:
-    import gc
-
-    from . import metadata
-    from .Spec import Spec
-
-    # Avoid ~50ms of cyclic GC pauses during one-shot builds; `Spec.__exit__` breaks DOM/Spec cycles.
-    gcWasEnabled = gc.isenabled()
-    gc.disable()
-    try:
-        with Spec(
-            inputFilename=options.infile,
-            debug=options.debug,
-            debugPrint=options.debugPrint,
-            token=options.ghToken,
-            lineNumbers=options.lineNumbers,
-        ) as doc:
-            if not doc.valid:
-                m.die("Spec is in an invalid state; exitting.")
-                return
-            doc.mdCommandLine = metadata.fromCommandLine(extras)
-            if options.errorLevel:
-                doc.mdCommandLine.addData("Die On", options.errorLevel)
-            if options.errorTiming:
-                doc.mdCommandLine.addData("Die When", options.errorTiming)
-            if options.byos:
-                doc.mdCommandLine.addData("Group", "byos")
-            doc.preprocess()
-            doc.finish(outputFilename=options.outfile)
-    finally:
-        if gcWasEnabled:
-            gc.enable()
-
-
-def handleEchidna(options: argparse.Namespace, extras: list[str]) -> None:
-    from . import metadata, publish
-    from .Spec import Spec
-
-    with Spec(inputFilename=options.infile, token=options.ghToken) as doc:
-        if not doc.valid:
-            m.die("Spec is in an invalid state; exitting.")
-            return
-        doc.mdCommandLine = metadata.fromCommandLine(extras)
-        doc.mdCommandLine.addData("Prepare For TR", "yes")
-        doc.preprocess()
-        addDirs = [] if options.selfContained else options.additionalDirectories
-        if options.justTar:
-            tarBytes = publish.prepareTar(doc, additionalDirectories=addDirs)
-            sys.stdout.buffer.write(tarBytes)
-        else:
-            publish.publishEchidna(
-                doc,
-                username=options.un,
-                password=options.pw,
-                decision=options.decision,
-                additionalDirectories=addDirs,
-                cc=options.cc,
-                editorial=options.editorial,
-                timeout=options.timeout,
-            )
-
-
-def handleWatch(options: argparse.Namespace, extras: list[str]) -> None:
-    from . import metadata
-    from .Spec import Spec
-
-    with Spec(inputFilename=options.infile, token=options.ghToken) as doc:
-        if not doc.valid:
-            m.die("Spec is in an invalid state; exitting.")
-            return
-        doc.mdCommandLine = metadata.fromCommandLine(extras)
-        if options.byos:
-            doc.mdCommandLine.addData("Group", "byos")
-        doc.watch(outputFilename=options.outfile)
-
-
-def handleServe(options: argparse.Namespace, extras: list[str]) -> None:
-    from . import metadata
-    from .Spec import Spec
-
-    with Spec(inputFilename=options.infile, token=options.ghToken) as doc:
-        if not doc.valid:
-            m.die("Spec is in an invalid state; exitting.")
-            return
-        doc.mdCommandLine = metadata.fromCommandLine(extras)
-        # Can't have an error killing the watcher
-        doc.mdCommandLine.addData("Die On", "nothing")
-        if options.byos:
-            doc.mdCommandLine.addData("Group", "byos")
-        doc.watch(outputFilename=options.outfile, port=int(options.port))
-
-
-def handleDebug(options: argparse.Namespace, extras: list[str]) -> None:
-    from . import metadata
-    from .Spec import Spec
-
-    m.state.dieOn = "nothing"
-    m.state.printOn = "fatal"
-    if options.printExports:
-        with Spec(inputFilename=options.infile) as doc:
-            doc.mdCommandLine = metadata.fromCommandLine(extras)
-            doc.preprocess()
-            doc.printTargets()
-    elif options.jsonCode:
-        with Spec(inputFilename=options.infile) as doc:
-            doc.mdCommandLine = metadata.fromCommandLine(extras)
-            doc.preprocess()
-            exec(f"print(config.printjson({options.jsonCode}))")
-    elif options.code:
-        with Spec(inputFilename=options.infile) as doc:
-            doc.mdCommandLine = metadata.fromCommandLine(extras)
-            doc.preprocess()
-            exec(f"print({options.code})")
-    elif options.refreshData:
-        from . import update
-
-        m.state.printOn = "everything"
-        update.updateReadonlyDataFiles()
-        m.warn("Don't forget to bump the version number!")
-    elif options.printMetadata:
-        import json
-
-        from . import printjson
-
-        with Spec(inputFilename=options.infile) as doc:
-            doc.mdCommandLine = metadata.fromCommandLine(extras)
-            doc.preprocess()
-            md = {
-                "defaults.include": doc.mdDefaults.allData if doc.mdDefaults else [],
-                "computed-metadata.include": doc.mdOverridingDefaults.allData if doc.mdOverridingDefaults else [],
-                "document": doc.mdDocument.allData if doc.mdDocument else [],
-                "command-line": doc.mdCommandLine.allData,
-            }
-            print(json.dumps(md, indent=2, default=printjson.getjson))  # noqa: T201
-
-
-def handleRefs(options: argparse.Namespace, extras: list[str]) -> None:
-    import json
-
-    from . import datablocks, metadata, printjson
-    from .refs import ReferenceManager
-    from .Spec import Spec
-
-    m.state.dieOn = "nothing"
-    m.state.printOn = "nothing"
-    with Spec(inputFilename=options.infile) as doc:
-        standaloneRm: ReferenceManager | None = None
-        try:
-            if doc.valid:
-                doc.mdCommandLine = metadata.fromCommandLine(extras)
-                doc.preprocess()
-                rm = doc.refs
-            else:
-                standaloneRm = ReferenceManager()
-                standaloneRm.initializeRefs(datablocks=datablocks)
-                rm = standaloneRm
-            refs = rm.queryAllRefs(
-                text=options.text,
-                linkFor=options.linkFor,
-                linkType=options.linkType,
-                status=options.status,
-                spec=options.spec,
-                latestOnly=options.latestOnly,
-                exact=options.exact,
-            )
-            if m.state.printMode == "json":
-                dumped = json.dumps(refs, indent=2, default=printjson.getjson)
-                dumped = dumped[1:]  # Remove the opening [ since that's printed by printOpener()
-                m.p(dumped)  # Go straight to m.p() so no formatting happens.
-                sys.exit(0)  # Exit early so printCloser() doesn't run
-            else:
-                m.state.printOn = "everything"
-                m.say(printjson.printjson(refs))
-        finally:
-            if standaloneRm is not None:
-                standaloneRm.close()
-
-
-def handleIssuesList(options: argparse.Namespace) -> None:
-    from . import issuelist
-
-    if options.printTemplate:
-        issuelist.printHelpMessage()
-    else:
-        success = issuelist.printIssueList(options.infile, options.outfile)
-        if not success:
-            m.failure("An error prevented the issues list from being generated.")
-
-
-def handleSource(options: argparse.Namespace) -> None:
-    from . import fonts
-
-    try:
-        fontPath = config.scriptPath("fonts", "smallblocks.bsfont")
-        font = fonts.Font.fromPath(fontPath)
-        fonts.replaceComments(font=font, inputFilename=options.infile, outputFilename=options.outfile)
-    except Exception as e:
-        m.die(f"Error trying to embiggen text:\n{e}")
-        return
-
-
-def handleOutline(options: argparse.Namespace) -> None:
-    from . import outline
-    from .Spec import Spec
-
-    with Spec(inputFilename=options.infile) as doc:
-        if not doc.valid:
-            return
-        with m.messagesSilent() as _:
-            doc.preprocess()
-        m.say(outline.printOutline(doc))
-
-
-def handleTest(options: argparse.Namespace, extras: list[str]) -> None:
-    from . import metadata, test
-
-    groups = test.TestGroup.NONE
-    for name in options.groupNames:
-        groups |= test.TestGroup[name]
-    options.groups = groups
-    filters = test.TestFilter.fromOptions(options)
-    if options.rebase and not (filters.groups & test.TestGroup.SPECS):
-        m.die("--rebase cannot be used with only --unit.")
-        sys.exit(1)
-    md = metadata.fromCommandLine(extras)
-    m.state.dieOn = "nothing"
-    if options.rebase:
-        test.rebase(filters, md=md, profile=options.profile)
-    else:
-        result = test.run(filters, md=md, profile=options.profile)
-        sys.exit(0 if result else 1)
-
-
-def handleProfile(options: argparse.Namespace, extras: list[str]) -> None:
-    from . import profiling
-
-    profiling.handleProfileCli(options, extras, cliMain=main)
-
-
-def handleTemplate(options: argparse.Namespace) -> None:
-    from . import template
-
-    if not options.outfile:
-        ret = template.getTemplate(options.variant)
-        if ret:
-            m.say(ret)
-        else:
-            m.failure("Could not generate a template.")
-    else:
-        with open(options.outfile, "w", encoding="utf-8") as fh:
-            fh.write(template.getTemplate(options.variant) or "")
-
-
-def handleWpt(options: argparse.Namespace) -> None:
-    from . import template
-
-    if options.template:
-        if not options.outfile:
-            ret = template.getTemplate("wpt")
-            if ret:
-                m.say(ret)
-            else:
-                m.failure("Could not generate a template.")
-        else:
-            with open(options.outfile, "w", encoding="utf-8") as fh:
-                fh.write(template.getTemplate("wpt") or "")
-    else:
-        m.failure("Unknown sub-option for `bikeshed wpt` (currently only --template is supported).")
+    return argparser

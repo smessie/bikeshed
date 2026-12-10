@@ -26,9 +26,9 @@ PROD_TYPE_RE = re.compile(
     (\S+)
     (?:\s+
         \[\s*
-        (-?(?:\d+[\w-]*|∞|[Ii]nfinity|&infin;|&\#8734;))\s*
+        ([-−]?(?:\d+[\w-]*|∞|[Ii]nfinity|&infin;|&\#8734;))\s*
         ,\s*
-        (-?(?:\d+[\w-]*|∞|[Ii]nfinity|&infin;|&\#8734;))\s*
+        ([-−]?(?:\d+[\w-]*|∞|[Ii]nfinity|&infin;|&\#8734;))\s*
         \]\s*
     )?$
     """,
@@ -62,12 +62,20 @@ PROD_GRAMMAR_START_SET = frozenset(PROD_GRAMMAR_START_CHARS)
 
 _PROD_HASH_MULT_RE = re.compile(r"#\{\s*\d+(?:\s*,(?:\s*\d+)?)?\s*\}")
 _PROD_MULT_RE = re.compile(r"\{\s*\d+(?:\s*,(?:\s*\d+)?)?\s*\}")
-# Negative lookahead `(?!')` avoids linking quoted literal delim tokens like `','` or `'+'`.
+# Trailing `'` checks at the match sites avoid linking quoted literal delim tokens like `','`, `'+'`, `'||'`.
 # Stream mode (`<pre class=prod>`) accepts HTML entity-encoded `&&`; raw-text mode (`<xmp>`/fenced) matches literal `&&`.
-_PROD_DOUBLE_AMP_RE = re.compile(r"(?:&&|&amp;&amp;|&#38;&#38;|&#[xX]0*26;&#[xX]0*26;)(?!')")
-_PROD_GRAMMAR_TEXT_RE = re.compile(
-    r"#\{\s*\d+(?:\s*,(?:\s*\d+)?)?\s*\}|\{\s*\d+(?:\s*,(?:\s*\d+)?)?\s*\}|(?:&&|\|\||[?!#*+|,])(?!')",
+_PROD_AMP_ENTITY_RE = re.compile(r"&amp;|&#38;|&#[xX]0*26;")
+_PROD_DOUBLE_AMP_RE = re.compile(r"&&|&amp;&amp;|&#38;&#38;|&#[xX]0*26;&#[xX]0*26;")
+_PROD_QUOTED_LITERAL_RE = re.compile(
+    r"'(?:(?:[^'\s<&\[\\]|&&|&amp;&amp;|&#38;&#38;|&#[xX]0*26;&#[xX]0*26;)+|#?\{\s*\d+(?:\s*,(?:\s*\d+)?)?\s*\})'",
 )
+_PROD_GRAMMAR_TEXT_RE = re.compile(
+    r"'(?:[^'\s]+|#?\{\s*\d+(?:\s*,(?:\s*\d+)?)?\s*\})'"
+    + r"|#\{\s*\d+(?:\s*,(?:\s*\d+)?)?\s*\}"
+    + r"|\{\s*\d+(?:\s*,(?:\s*\d+)?)?\s*\}"
+    + r"|\|\||\||&&|[?!#*+,]",
+)
+_WORD_CHAR_RE = re.compile(r"\w")
 _RANGE_NUM_RE = re.compile(r"(\d+)([\w-]*)")
 
 
@@ -514,33 +522,56 @@ def _makeGrammarLink(s: Stream, start: int, end: int, lt: str, text: str) -> lis
     return [startTag, content, endTag]
 
 
+def parseCSSProductionLiteral(s: Stream, start: int) -> ResultT[RawText | SafeText]:
+    """Consume a single-quoted CSS grammar literal (e.g. `'||'`, `'|='`, `'{1,2}'`) so symbols inside aren't linked."""
+    if s[start] != "'":
+        return Err(start)
+    if start > 0:
+        prev = s.chars[start - 1]
+        if prev.isalnum() or prev in ("_", "'"):
+            return Err(start)
+    match, end, _ = s.matchRe(start, _PROD_QUOTED_LITERAL_RE)
+    if match is None:
+        return Err(start)
+    raw = match.group(0)
+    if "&" in raw:
+        return Ok(SafeText.fromStream(s, start, end, _PROD_AMP_ENTITY_RE.sub("&", raw)), end)
+    return Ok(RawText.fromStream(s, start, end), end)
+
+
 def parseCSSProductionGrammar(s: Stream, start: int) -> ResultT[list[ParserNode]]:
     """Parse a CSS production grammar combinator or multiplier at `start` (`?`, `!`, `#`, `*`, `+`, `|`, `||`, `&&`, `,`, `{A}`, `{A,B}`, `#{...}`)."""
     ch = s[start]
-    # Checking `!= "'"` avoids linking quoted literal delim tokens like `','`, `'+'`, `'#'`.
+    # Checking `!= "'"` avoids linking quoted literal delim tokens like `','`, `'+'`, `'#'`, `'||'`.
     if ch == "#":
         match, end, _ = s.matchRe(start, _PROD_HASH_MULT_RE)
         if match is not None:
-            return Ok(_makeGrammarLink(s, start, end, "#", match.group(0)), end)
+            if s[end] != "'":
+                return Ok(_makeGrammarLink(s, start, end, "#", match.group(0)), end)
+            return Err(start)
         if s[start + 1] != "'":
             return Ok(_makeGrammarLink(s, start, start + 1, "#", "#"), start + 1)
         return Err(start)
     if ch == "{":
         match, end, _ = s.matchRe(start, _PROD_MULT_RE)
         if match is not None:
-            tok = match.group(0)
-            lt = "{A,B}" if "," in tok else "{A}"
-            return Ok(_makeGrammarLink(s, start, end, lt, tok), end)
+            if s[end] != "'":
+                tok = match.group(0)
+                lt = "{A,B}" if "," in tok else "{A}"
+                return Ok(_makeGrammarLink(s, start, end, lt, tok), end)
+            return Err(start)
         return Err(start)
     if ch == "|":
-        if s.slice(start, start + 2) == "||" and s[start + 2] != "'":
-            return Ok(_makeGrammarLink(s, start, start + 2, "||", "||"), start + 2)
+        if s.slice(start, start + 2) == "||":
+            if s[start + 2] != "'":
+                return Ok(_makeGrammarLink(s, start, start + 2, "||", "||"), start + 2)
+            return Err(start)
         if s[start + 1] != "'":
             return Ok(_makeGrammarLink(s, start, start + 1, "|", "|"), start + 1)
         return Err(start)
     if ch == "&":
         match, end, _ = s.matchRe(start, _PROD_DOUBLE_AMP_RE)
-        if match is not None:
+        if match is not None and s[end] != "'":
             return Ok(_makeGrammarLink(s, start, end, "&&", "&&"), end)
         return Err(start)
     if ch in ("?", "!", "*", "+", ","):
@@ -568,11 +599,29 @@ def parseCSSProductionGrammarInText(
     def off(n: int) -> int:
         return baseOffset + n if exactOffsets else baseOffset
 
-    for match in _PROD_GRAMMAR_TEXT_RE.finditer(text):
+    textLen = len(text)
+    scanPos = 0
+    while (match := _PROD_GRAMMAR_TEXT_RE.search(text, scanPos)) is not None:
+        tok = match.group(0)
         mStart, mEnd = match.span()
+        if tok[0] == "'":
+            if mStart > 0 and (text[mStart - 1] == "'" or _WORD_CHAR_RE.match(text, mStart - 1) is not None):
+                # Preceded by a word char or quote, so this is not a standalone quoted literal.
+                scanPos = mStart + 1
+            else:
+                # Skip single-quoted literals (e.g. `'||'`, `'|='`, `'{1,2}'`) so they stay literal text.
+                scanPos = mEnd
+            continue
+        if mEnd < textLen and text[mEnd] == "'":
+            if tok.startswith("#{"):
+                # With `#{...}` rejected by the trailing quote, the leading `#` still matches on its own.
+                tok = "#"
+                mEnd = mStart + 1
+            else:
+                scanPos = mStart + 1
+                continue
         if mStart > pos:
             nodes.append(SafeText.fromStream(s, off(pos), off(mStart), text[pos:mStart]))
-        tok = match.group(0)
         if tok.startswith("#{"):
             lt = "#"
         elif tok.startswith("{"):
@@ -581,6 +630,7 @@ def parseCSSProductionGrammarInText(
             lt = tok
         nodes.extend(_makeGrammarLink(s, off(mStart), off(mEnd), lt, tok))
         pos = mEnd
+        scanPos = mEnd
     if pos < len(text):
         nodes.append(SafeText.fromStream(s, off(pos), off(len(text)), text[pos:]))
     return nodes

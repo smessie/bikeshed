@@ -32,12 +32,15 @@ DOCTYPES_CACHE_VERSION = 1
 
 @dataclasses.dataclass
 class Doctype:
-    org: Org
-    group: Group
-    status: Status
+    org: Org | None
+    group: Group | None
+    status: Status | None
 
     def __str__(self) -> str:
-        return f"Doctype<org={self.org.name}, group={self.group.fullName()}, status={self.status.fullName()}>"
+        orgStr = self.org.name if self.org is not None else "(not provided)"
+        groupStr = self.group.fullName() if self.group is not None else "(not provided)"
+        statusStr = self.status.fullName() if self.status is not None else "(not provided)"
+        return f"Doctype<org={orgStr}, group={groupStr}, status={statusStr}>"
 
 
 @dataclasses.dataclass
@@ -51,6 +54,8 @@ class DoctypeManager:
         import kdl as kdlMod
 
         self = DoctypeManager()
+        # Default `version="auto"` tries KDL 2 first and falls back to KDL 1 so older
+        # live/remote `doctypes.kdl` files from `bikeshed-boilerplate` continue parsing.
         kdlDoc = kdlMod.parse(data)
 
         for node in kdlDoc.getAll("status"):
@@ -89,14 +94,14 @@ class DoctypeManager:
             raise ValueError(msg)
         self = DoctypeManager()
         for name, longName, requires, groupTypes in data["genericStatuses"]:
-            status = Status(name, longName, NIL_ORG, list(requires), list(groupTypes))
+            status = Status(name, longName, None, list(requires), list(groupTypes))
             self.genericStatuses[name] = status
         for orgName, groupsRaw, statusesRaw in data["orgs"]:
             org = Org(orgName)
             for gName, privSec, requires, groupType in groupsRaw:
-                org.groups[gName] = Group(gName, privSec, org, list(requires), groupType)
+                org.groups[gName] = Group(gName, privSec, orgName, list(requires), groupType)
             for sName, longName, requires, groupTypes in statusesRaw:
-                org.statuses[sName] = Status(sName, longName, org, list(requires), list(groupTypes))
+                org.statuses[sName] = Status(sName, longName, orgName, list(requires), list(groupTypes))
             self.orgs[orgName] = org
         return self
 
@@ -127,6 +132,21 @@ class DoctypeManager:
         if cachePath is not None:
             _writeDoctypesCache(cachePath, mgr.toJsonDict(sourceHash=sourceHash))
         return mgr
+
+    def merge(self, other: DoctypeManager) -> None:
+        """Overlay generic statuses, orgs, groups, and org statuses from `other` onto this manager."""
+        self.genericStatuses.update(other.genericStatuses)
+        for orgName, otherOrg in other.orgs.items():
+            existing = self.orgs.get(orgName)
+            if existing is None:
+                self.orgs[orgName] = Org(
+                    orgName,
+                    groups=dict(otherOrg.groups),
+                    statuses=dict(otherOrg.statuses),
+                )
+            else:
+                existing.groups.update(otherOrg.groups)
+                existing.statuses.update(otherOrg.statuses)
 
     def getStatuses(self, name: str) -> list[Status]:
         statuses = []
@@ -176,7 +196,7 @@ class DoctypeManager:
 
     def getDoctype(self, orgName: str | None, groupName: str | None, statusName: str | None) -> Doctype:
         org, group, status = utils.canonicalize(self, orgName, groupName, statusName)
-        return Doctype(org if org else NIL_ORG, group if group else NIL_GROUP, status if status else NIL_STATUS)
+        return Doctype(org, group, status)
 
 
 @dataclasses.dataclass
@@ -187,103 +207,82 @@ class Org:
 
     @staticmethod
     def fromKdlNode(node: kdl.Node) -> Org:
-        name = t.cast(str, node.args[0]).upper()
+        name = t.cast(str, node(0)).upper()
         self = Org(name)
         for child in node.getAll("group"):
-            g = Group.fromKdlNode(child, org=self)
+            g = Group.fromKdlNode(child, orgName=name)
             self.groups[g.name] = g
         for child in node.getAll("status"):
-            s = Status.fromKdlNode(child, org=self)
+            s = Status.fromKdlNode(child, orgName=name)
             self.statuses[s.name] = s
         return self
-
-    def __bool__(self) -> bool:
-        return self != NIL_ORG
-
-
-NIL_ORG = Org("(not provided)")
 
 
 @dataclasses.dataclass
 class Group:
     name: str
     privSec: bool
-    org: Org
+    orgName: str | None = None
     requires: list[str] = dataclasses.field(default_factory=list)
     type: str | None = None
 
     def fullName(self) -> str:
-        if self.org:
-            return self.org.name + "/" + self.name
-        else:
-            return self.name
+        if self.orgName is not None:
+            return self.orgName + "/" + self.name
+        return self.name
 
     @staticmethod
-    def fromKdlNode(node: kdl.Node, org: Org) -> Group:
-        name = t.cast(str, node.args[0]).upper()
-        privSec = t.cast(bool, node.props.get("priv-sec", False))
-        if "type" in node.props:
-            groupType = str(node.props.get("type")).lower()
-        else:
-            groupType = None
-        self = Group(name, privSec, org, type=groupType)
+    def fromKdlNode(node: kdl.Node, orgName: str | None = None) -> Group:
+        name = t.cast(str, node(0)).upper()
+        privSec = t.cast(bool, node.getEntry("priv-sec", False))
+        rawType = node.getEntry("type", None)
+        groupType = str(rawType).lower() if rawType is not None else None
+        self = Group(name, privSec, orgName=orgName, type=groupType)
         for n in node.getAll("requires"):
             self.requires.extend(t.cast("list[str]", n.getArgs((..., str))))
         return self
-
-    def __bool__(self) -> bool:
-        return self != NIL_GROUP
-
-
-NIL_GROUP = Group("(not provided)", privSec=False, org=NIL_ORG)
 
 
 @dataclasses.dataclass
 class Status:
     name: str
     longName: str
-    org: Org
+    orgName: str | None = None
     requires: list[str] = dataclasses.field(default_factory=list)
     groupTypes: list[str] = dataclasses.field(default_factory=list)
 
     def fullName(self) -> str:
-        if self.org:
-            return self.org.name + "/" + self.name
-        else:
-            return self.name
+        if self.orgName is not None:
+            return self.orgName + "/" + self.name
+        return self.name
 
     def looselyMatch(self, rawStatus: str) -> bool:
         orgName, statusName = utils.splitOrg(rawStatus)
         if statusName and self.name.upper() != statusName.upper():
             return False
-        if orgName and self.org.name != orgName.upper():
+        if orgName and self.orgName != orgName.upper():
             return False
         return True
 
     @staticmethod
-    def fromKdlNode(node: kdl.Node, org: Org | None = None) -> Status:
-        if org is None:
-            org = NIL_ORG
-        name = t.cast(str, node.args[0]).upper()
-        longName = t.cast(str, node.args[1])
-        self = Status(name, longName, org)
+    def fromKdlNode(node: kdl.Node, orgName: str | None = None) -> Status:
+        name = t.cast(str, node(0)).upper()
+        longName = t.cast(str, node(1))
+        self = Status(name, longName, orgName=orgName)
         for n in node.getAll("requires"):
             self.requires.extend(t.cast("list[str]", n.getArgs((..., str))))
         for n in node.getAll("group-types"):
             self.groupTypes.extend(str(x).lower() for x in n.getArgs((..., str)))
         return self
 
-    def __bool__(self) -> bool:
-        return self != NIL_STATUS
-
-
-NIL_STATUS = Status("(not provided)", "", org=NIL_ORG)
-
 
 def _writeDoctypesCache(cachePath: str, payload: DoctypesCacheDict) -> None:
     """Atomically write the JSON cache; silently skip on read-only installs (`OSError`)."""
     tmpPath = f"{cachePath}.{os.getpid()}.{id(payload)}.tmp"
     try:
+        parent = os.path.dirname(cachePath)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(tmpPath, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
         os.replace(tmpPath, cachePath)

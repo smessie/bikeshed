@@ -5,8 +5,8 @@ line-length = 120
 disable = [
     "arguments-differ",
     "assignment-from-none",              # false pos, MyPy catches real cases
-    "bare-except",                       # This is fine
-    "broad-except",
+    "bare-except",                       # ruff does this (E722)
+    "broad-except",                      # ruff does this (BLE001)
     "broad-exception-raised",            # Only available in later pylint
     "c-extension-no-member",             # seems to be weird false pos
     "consider-iterating-dictionary",     # lol no
@@ -33,6 +33,7 @@ disable = [
     "no-else-raise",                     # ditto
     "no-else-return",                    # ditto
     "no-member",                         # mypy handles this better
+    "not-callable",                      # mypy handles this better
     "pointless-string-statement",        # fine as alt comment syntax
     "redefined-builtin",
     "superfluous-parens",                # don't care
@@ -59,8 +60,6 @@ disable = [
 target-version = "py312"
 lint.ignore = [
     "E501",
-    # bare except is fine
-    "E722",
     # don't care
     "E741",
     # don't care
@@ -116,6 +115,7 @@ lint.ignore = [
 line-length = 120
 lint.select = [
     "ANN",
+    "BLE",
     "E",
     "F",
     "N",
@@ -152,21 +152,23 @@ banned-module-level-imports = [
     "cddlparser",
     "isodate",
     "kdl",
-    "pygments",
+    "railroad",
     "requests",
     "tenacity",
     # Heavy internal modules that must stay lazy-loaded.
     "bikeshed.Spec",
     "bikeshed.cddl",
     "bikeshed.fonts",
-    "bikeshed.highlight.legacy",
     "bikeshed.idl.ast",
+    "bikeshed.idl.builders",
+    "bikeshed.idl.builtins",
     "bikeshed.idl.main",
-    "bikeshed.idl.markers",
     "bikeshed.idl.merge",
     "bikeshed.idl.parser",
     "bikeshed.idl.productions",
+    "bikeshed.idl.queries",
     "bikeshed.idl.tokenizer",
+    "bikeshed.idl.validation",
     "bikeshed.profiling",
     "bikeshed.publish",
     "bikeshed.test",
@@ -186,22 +188,23 @@ banned-module-level-imports = [
 "bikeshed/Spec.py" = ["N813", "E731"]
 "bikeshed/h/dom.py" = ["N818"]
 "bikeshed/__init__.py" = ["E402", "T201"]
-"bikeshed/cli.py" = ["S102", "PLC0415"]
-"bikeshed/extensions.py" = ["S102"]
+"bikeshed/cli/__init__.py" = ["PLC0415"]
+"bikeshed/cli/handlers.py" = ["PLC0415"]
 "bikeshed/messages.py" = ["T201", "SIM115", "PLW0603"]
-"bikeshed/pyg.py" = ["RUF012", "TID253"]
 # Leaf modules that are themselves lazy-loaded:
 "bikeshed/cddl.py" = ["TID253"]
 "bikeshed/fonts/*.py" = ["TID253"]
-"bikeshed/highlight/legacy.py" = ["TID253"]
 "bikeshed/idl/ast.py" = ["TID253"]
+"bikeshed/idl/builders.py" = ["TID253"]
+"bikeshed/idl/builtins.py" = ["TID253"]
 "bikeshed/idl/main.py" = ["TID253"]
-"bikeshed/idl/markers.py" = ["TID253"]
 "bikeshed/idl/merge.py" = ["TID253"]
 "bikeshed/idl/parser.py" = ["TID253"]
 "bikeshed/idl/productions.py" = ["TID253"]
+"bikeshed/idl/queries.py" = ["TID253"]
 "bikeshed/idl/tokenizer.py" = ["TID253"]
-"bikeshed/profiling.py" = ["TID253"]
+"bikeshed/idl/validation.py" = ["TID253"]
+"bikeshed/profiling/*.py" = ["TID253"]
 "bikeshed/publish.py" = ["TID253"]
 "bikeshed/test.py" = ["TID253"]
 "bikeshed/update/update*.py" = ["TID253"]

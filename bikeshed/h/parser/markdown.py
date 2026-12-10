@@ -10,10 +10,9 @@ from ... import messages as m
 from ... import t
 from .. import elements
 from ..tree import Element
-from .html import CharRefContext, isDatablockClass, parseCharRef
+from .html import CharRefContext, parseCharRef
+from .indents import findLineEnd, skipHws
 from .nodes import (
-    _AUTO_CLOSE_END_TAGS,
-    _AUTO_CLOSE_START_TAGS,
     EmphDelim,
     EndTag,
     ParserNode,
@@ -28,7 +27,9 @@ from .nodes import (
 )
 from .preds import isControl, isWhitespace
 from .result import Err, Ok
+from .shortcuts import isDatablockClass
 from .stream import Stream
+from .tagstack import _AUTO_CLOSE_END_TAGS, _AUTO_CLOSE_START_TAGS
 
 if t.TYPE_CHECKING:
     from .result import ResultT
@@ -53,7 +54,7 @@ _AUTO_CLOSABLE_TAGS: frozenset[str] = frozenset(
 )
 
 
-def parseEmphasisRun(s: Stream, start: int) -> ResultT[RawText]:
+def parseEmphasisRun(s: Stream, start: int) -> ResultT[RawText | EmphDelim]:
     """Parse a contiguous run of `*` characters at `start`, returning an `EmphDelim` if CommonMark-flanking or plain `RawText`."""
     if s[start] != "*":
         return Err(start)
@@ -254,7 +255,7 @@ def resolveEmphasis(nodes: list[ParserNode], blockElements: t.Collection[str] = 
     autoClosableTags = _AUTO_CLOSABLE_TAGS
 
     for idx, node in enumerate(nodes):
-        if type(node) is RawText:
+        if type(node) is RawText or type(node) is SafeText:
             if not delimsByDepth or depth not in delimsByDepth:
                 continue
             text = node.text
@@ -317,17 +318,6 @@ def resolveEmphasis(nodes: list[ParserNode], blockElements: t.Collection[str] = 
             else:
                 frameDelims.append(entry)
             trailingNewline = False
-        elif type(node) is SafeText:
-            # Mirrors the `RawText` branch above; kept separate so `type(node) is RawText` wins the first hot check.
-            if not delimsByDepth or depth not in delimsByDepth:
-                continue
-            text = node.text
-            if "\n" in text:
-                if _BLANK_LINE_RE.search(text) or (trailingNewline and text.split("\n", 1)[0].strip(" \t") == ""):
-                    _resolveDelimFrame(delimsByDepth.pop(depth))
-                trailingNewline = text.rsplit("\n", 1)[1].strip(" \t") == ""
-            elif text.strip(" \t") != "":
-                trailingNewline = False
         elif type(node) is SelfClosedTag or type(node) is RawElement or type(node) is SafeElement:
             tag = node.tag
             if depth > 0 and frameTags[-1] in autoClosableTags and tag in autoCloseStartTags:
@@ -417,6 +407,17 @@ def parseCodeSpan(s: Stream, start: int) -> ResultT[list[ParserNode]]:
     return Ok([startTag, content, endTag], i)
 
 
+def isFencedCodeStart(s: Stream, cStart: int, lineEnd: int) -> bool:
+    """Return True if `cStart` starts a valid fenced code block opener (no backticks in info string)."""
+    chars = s.chars
+    if cStart >= lineEnd or chars[cStart] not in ("`", "~"):
+        return False
+    match = fencedStartRe.match(chars, cStart, lineEnd)
+    if match is None:
+        return False
+    return "`" not in chars[match.end() : lineEnd]
+
+
 def parseFencedCodeBlock(s: Stream, start: int, *, atLineStart: bool = False) -> ResultT[SafeElement]:
     """Parse a Markdown fenced code block (```` ``` ```` or `~~~`) into a `<pre>` `SafeElement`."""
     if not atLineStart and s.precedingTextOnLine(start).strip() != "":
@@ -453,19 +454,21 @@ def parseFencedCodeBlock(s: Stream, start: int, *, atLineStart: bool = False) ->
         # into the contents string.
         contents += text
 
-        # Ending fence needs only whitespace preceding it (tolerating minor indent differences per CommonMark).
+        # Ending fence needs only whitespace preceding it (tolerating minor indent differences per CommonMark)
+        # and only optional spaces/tabs following it on the line (CommonMark §4.5).
+        match, fenceEnd, _ = s.matchRe(i, fencedStartRe)
+        assert match is not None
         if s.precedingTextOnLine(i).strip() == "":
-            # Consume the whole fence, since it can be longer.
-            _, i, _ = s.matchRe(i, fencedStartRe)
-            break
+            lineEnd = findLineEnd(s, fenceEnd)
+            if skipHws(s.chars, fenceEnd, lineEnd) == lineEnd:
+                i = lineEnd
+                break
 
         # Otherwise I just hit a line that happens to have
-        # a fence lookalike- on it, but not closing this one.
+        # a fence lookalike on it, but not closing this one.
         # Skip the fence and continue.
-
-        match, i, _ = s.matchRe(i, fencedStartRe)
-        assert match is not None
         contents += match.group(0)
+        i = fenceEnd
 
     # At this point i is past the end of the code block.
     preEl = Element.newEmpty("pre")

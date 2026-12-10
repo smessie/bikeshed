@@ -3,37 +3,32 @@ from __future__ import annotations
 from .. import h, t
 
 if t.TYPE_CHECKING:
+    from .builders import IDLBuilder
+    from .builtins import normalizeIdlWhitespace
     from .main import (
-        combineIdlLinkingTexts,
         getParser,
         markupIDLBlock,
     )
-    from .markers import IDLUI, DebugIDLBuilder, IDLBuilder, IDLSilent, IDLTreeBuilder, normalizeIdlWhitespace
     from .merge import mergeMarkup
-    from .parser import IDLParser
     from .productions import nodesFromType
+    from .queries import IDLParser
+    from .validation import IDLUI, IDLSilent
 
 _EXPORTS: dict[str, str] = {
-    "IDLParser": "parser",
-    "combineIdlLinkingTexts": "main",
+    "IDLParser": "queries",
     "getParser": "main",
     "markupIDLBlock": "main",
-    "normalizeIdlWhitespace": "markers",
-    "IDLUI": "markers",
-    "DebugIDLBuilder": "markers",
-    "IDLBuilder": "markers",
-    "IDLSilent": "markers",
-    "IDLTreeBuilder": "markers",
+    "normalizeIdlWhitespace": "builtins",
+    "IDLUI": "validation",
+    "IDLSilent": "validation",
+    "IDLBuilder": "builders",
     "mergeMarkup": "merge",
     "nodesFromType": "productions",
 }
 
 
 def markupIDL(doc: t.SpecT) -> None:
-    doc.pendingIdlBlocks.clear()
-    doc.pendingParsedIdlBlocks.clear()
-    doc.normativeIdlBlocks.clear()
-    doc.preResolvedRefs.clear()
+    doc.idlCddl.clearIdl()
     if not h.findByClass(doc, "idl", ordered=False) and not any(
         el.get("type") == "idl" for el in h.findByTag(doc, "script", ordered=False)
     ):
@@ -44,7 +39,7 @@ def markupIDL(doc: t.SpecT) -> None:
 
 
 def processIDL(doc: t.SpecT) -> None:
-    if not doc.pendingIdlBlocks and not doc.pendingParsedIdlBlocks:
+    if not doc.idlCddl.pendingIdlBlocks and not doc.idlCddl.pendingParsedIdlBlocks:
         return
     from .main import processIDL as _processIDL
 

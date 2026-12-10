@@ -113,6 +113,25 @@ def wrappedOutput() -> bool:
     return state.printMode in ("json", "markup")
 
 
+_SMOOTH_PROGRESS_CHARS = "▏▎▍▌▋▊▉█▁▂▃▄▅▆▇⚠✗"
+
+
+def progressTheme(stream: t.Any = None) -> str:
+    """Return `'smooth'` if `stream` (default `sys.stdout`) can encode its Unicode glyphs, else ASCII `'classic'`."""
+    if state.asciiOnly:
+        return "classic"
+    if stream is None:
+        stream = sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if not encoding:
+        return "smooth" if isinstance(stream, io.StringIO) else "classic"
+    try:
+        _SMOOTH_PROGRESS_CHARS.encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        return "classic"
+    return "smooth"
+
+
 def p(msg: str | tuple[str, str]) -> None:
     if isinstance(msg, tuple):
         msg, ascii = msg
@@ -332,7 +351,7 @@ def formatMessage(type: str, text: str, lineNum: str | None = None) -> str | tup
             return f"  <final-failure>{text}</final-failure>"
     elif state.printMode == "json":
         msg = {"lineNum": lineNum, "messageType": type, "text": text}
-        jsonText = "  " + json.dumps(msg)
+        jsonText = "  " + json.dumps(msg, ensure_ascii=False)
         if type not in ("success", "failure"):
             jsonText += ", "
         return jsonText
@@ -369,9 +388,17 @@ def formatMessage(type: str, text: str, lineNum: str | None = None) -> str | tup
     return printColor(headingText + ":", color, "bold") + " " + text  # pylint: disable=possibly-used-before-assignment
 
 
-def errorAndExit() -> None:
+class FatalBuildError(Exception):
+    """Raised when recorded diagnostics exceed the configured error threshold (`dieOn` / `dieWhen`)."""
+
+    def __init__(self, exitCode: int = 2) -> None:
+        super().__init__("Did not generate, due to errors exceeding the allowed error level.")
+        self.exitCode = exitCode
+
+
+def errorAndExit() -> t.NoReturn:
     failure("Did not generate, due to errors exceeding the allowed error level.")
-    sys.exit(2)
+    raise FatalBuildError
 
 
 @contextlib.contextmanager

@@ -12,22 +12,38 @@ import tenacity
 from .. import messages as m
 from .. import t
 from ..bsresult import Err, Ok, Result, isErr, isOk
-from .manifest import Manifest
+from .manifest import Manifest, UnsupportedManifestVersionError
 
+BOILERPLATE_VERSION: t.Final[int] = 1
 ghPrefix = "https://raw.githubusercontent.com/speced/bikeshed-boilerplate/main/"
 
 
 def update(path: str, dryRun: bool = False) -> set[str] | None:
     try:
         m.say("Downloading boilerplates...")
-        manifestText = requests.get(ghPrefix + "manifest-v1.kdl", timeout=5).text
-    except Exception as e:
+        response = requests.get(f"{ghPrefix}manifest-v{BOILERPLATE_VERSION}.kdl", timeout=5)
+        if response.status_code in (404, 410):
+            m.die(
+                f"Boilerplate channel v{BOILERPLATE_VERSION} is unavailable (HTTP {response.status_code}). Please update Bikeshed.",
+            )
+            return None
+        response.raise_for_status()
+        manifestText = response.text
+    except requests.RequestException as e:
         m.die(f"Couldn't download boilerplates manifest.\n{e}")
         return None
 
-    manifest = Manifest.fromString(manifestText)
+    try:
+        manifest = Manifest.fromString(manifestText, maxVersion=BOILERPLATE_VERSION)
+    except UnsupportedManifestVersionError as e:
+        m.die(str(e))
+        return None
     if not manifest:
         m.die(f"Error parsing the boilerplate manifest. Source was:\n{manifestText}")
+        return None
+    if manifest.sunset is not None:
+        detail = f": {manifest.sunset}" if manifest.sunset else "."
+        m.die(f"Boilerplate channel v{BOILERPLATE_VERSION} has been retired{detail}")
         return None
 
     newPaths: list[str] = pathsFromManifest(manifest)
@@ -82,7 +98,7 @@ async def updateFiles(localPrefix: str, newPaths: t.Sequence[str]) -> tuple[list
 
 
 async def updateFile(localPrefix: str, filePath: str, session: t.Any) -> Result[str, str]:
-    remotePath = ghPrefix + "boilerplate-v1/" + filePath
+    remotePath = f"{ghPrefix}boilerplate-v{BOILERPLATE_VERSION}/{filePath}"
     localPath = localizePath(localPrefix, "boilerplate/" + filePath)
     res = await downloadFile(remotePath, session)
     if isOk(res):
@@ -102,7 +118,7 @@ async def errorFromAsyncErr(res: Result[str, t.Awaitable[str]]) -> str | Excepti
         return t.cast(str, res.ok())
     try:
         x = await t.cast("t.Awaitable[str]", res.err())
-    except Exception as e:
+    except (aiohttp.ClientError, OSError, ValueError) as e:
         return e
     return x
 
@@ -131,8 +147,7 @@ async def downloadFile(path: str, session: t.Any) -> Result[str, t.Awaitable[str
 )
 async def saveFile(path: str, data: str) -> Result[str, t.Awaitable[str]]:
     dirPath = os.path.dirname(path)
-    if not os.path.exists(dirPath):
-        os.makedirs(dirPath)
+    os.makedirs(dirPath, exist_ok=True)
     async with aiofiles.open(path, "w", encoding="utf-8") as fh:
         await fh.write(data)
         return Ok(path)

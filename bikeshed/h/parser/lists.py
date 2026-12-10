@@ -7,11 +7,13 @@ from dataclasses import dataclass
 
 from ... import messages as m
 from ... import t
+from .. import elements
 from . import html
 from .indents import (
     IndentChecker,
     consumeIndentAt,
     findLineEnd,
+    isMidLine,
     lineLoc,
     nextLinePos,
     scanLineIndent,
@@ -51,29 +53,14 @@ if t.TYPE_CHECKING:
 
 
 RULE_RE = re.compile(r"(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
-_NUMBERED_START_RE = re.compile(r"(-?\d+)\.(?:[ \t]+|$)")
+_NUMBERED_START_RE = re.compile(r"(-?[0-9]+)\.(?:[ \t]+|$)")
 _BULLETED_START_RE = re.compile(r"[*+-](?:[ \t]+|$)")
 _DL_START_RE = re.compile(r"(:{1,2})(?:[ \t]+|$)")
 
-# HTML elements whose end tag is optional when their enclosing parent closes.
-_AUTO_CLOSABLE_CHILD: dict[str, tuple[str, ...]] = {
-    "li": ("ul", "ol"),
-    "dt": ("dl",),
-    "dd": ("dl",),
-    "td": ("tr", "table"),
-    "th": ("tr", "table"),
-    "tr": ("thead", "tbody", "tfoot", "table"),
-    "thead": ("table",),
-    "tbody": ("table",),
-    "tfoot": ("table",),
-    "colgroup": ("table",),
-    "caption": ("table",),
-    "option": ("optgroup", "select"),
-    "optgroup": ("select",),
-    "rt": ("rtc", "ruby"),
-    "rp": ("ruby",),
-    "rb": ("ruby",),
-    "rtc": ("ruby",),
+# Map parent tag -> child tags whose end tag is optional when that parent closes.
+_AUTO_CLOSABLE_CHILDREN: dict[str, frozenset[str]] = {
+    parent: frozenset(tag for rule in rules for tag in rule.closeTags)
+    for parent, rules in elements.AUTO_CLOSE_END_RULES.items()
 }
 
 
@@ -129,7 +116,7 @@ def matchListItemStart(
     ch = chars[cStart]
     if checkRule and ch in ("*", "-") and RULE_RE.match(chars, cStart, lineEnd):
         return None, None
-    if (ch == "-" or ch.isdigit()) and (match := _NUMBERED_START_RE.match(chars, cStart, lineEnd)):
+    if (ch == "-" or "0" <= ch <= "9") and (match := _NUMBERED_START_RE.match(chars, cStart, lineEnd)):
         return "numbered", match
     if ch in ("*", "+", "-") and (match := _BULLETED_START_RE.match(chars, cStart, lineEnd)):
         return "bulleted", match
@@ -435,7 +422,7 @@ def closeOpenElementsToDepth(
     unclosed = []
     for idx, entry in enumerate(leaked):
         tag = entry.startTag.tag
-        if idx > 0 and tag in _AUTO_CLOSABLE_CHILD and leaked[idx - 1].startTag.tag in _AUTO_CLOSABLE_CHILD[tag]:
+        if idx > 0 and tag in _AUTO_CLOSABLE_CHILDREN.get(leaked[idx - 1].startTag.tag, ()):
             continue
         unclosed.append(entry)
 
@@ -469,25 +456,30 @@ def parseHtmlListItem(
     onMacroNodes: MacroNodesCallback | None,
     outerStopAt: ListStop | None,
     parseSubBlocks: BlockRecurseFn,
+    atLineStart: bool = True,
 ) -> tuple[list[ParserNode], int]:
     """Parse an explicit HTML `<li>`/`<dt>`/`<dd>` item mixed into a synthetic Markdown list."""
     nodes: list[ParserNode] = []
     syntheticEntry = s.openEls.pushSynthetic(listStartTag)
     tagDepthBefore = len(s.openEls.tags)
-    bodyStart = consumeIndentAt(s, lineStart, s.config.indent, baseIndent)
-    assert bodyStart is not None
+    if atLineStart:
+        bodyStart = consumeIndentAt(s, lineStart, s.config.indent, baseIndent)
+        assert bodyStart is not None
+    else:
+        bodyStart = lineStart
     lineNodes, i = parseInlineNodes(
         s,
         bodyStart,
         stopAtNewline=True,
         minIndent=baseIndent,
         onMacroNodes=onMacroNodes,
+        stopAtTagDepth=tagDepthBefore,
     )
     nodes.extend(lineNodes)
-    if not s.inOpaqueElement():
+    if not s.inOpaqueElement() and not isMidLine(s, i):
         nodes.append(RawText(text="\n"))
 
-    if len(s.openEls.tags) > tagDepthBefore:
+    if len(s.openEls.tags) > tagDepthBefore and s.openEls.tags[tagDepthBefore].startTag.tag in htmlItemTags:
         openItemTag = s.openEls.tags[tagDepthBefore].startTag.tag
         itemStop = ListStop(
             baseIndent=baseIndent,
@@ -589,6 +581,7 @@ def parseList(
     curKind: ListItemKind | None = firstKind
     curMatch: re.Match[str] | None = firstMatch
     curHtmlTag: str | None = None
+    curHtmlAtLineStart = True
     curLineNum = listLineNum
     i = firstLineStart
 
@@ -605,8 +598,45 @@ def parseList(
                 onMacroNodes=onMacroNodes,
                 outerStopAt=outerStopAt,
                 parseSubBlocks=parseSubBlocks,
+                atLineStart=curHtmlAtLineStart,
             )
             nodes.extend(htmlItemNodes)
+            curHtmlAtLineStart = True
+            # If the HTML item closed mid-line, allow another sibling HTML item (e.g. `<li>a</li><li>b</li>`
+            # or `<dt>a</dt><dd>b</dd>`) or trailing comments on the same line, otherwise exit the list so
+            # non-list trailing content (e.g. `<div>`, `</section>`) parses outside the synthetic container.
+            if isMidLine(s, i):
+                remEnd = findLineEnd(s, i)
+                trailingNodes: list[ParserNode] = []
+                curPos = i
+                j = skipHws(chars, curPos, remEnd)
+                while j < remEnd and chars.startswith("<!--", j):
+                    commentNode, afterComment, _ = html.parseComment(s, j)
+                    if commentNode is None:
+                        break
+                    if j > curPos:
+                        trailingNodes.append(RawText.fromStream(s, curPos, j))
+                    trailingNodes.append(commentNode)
+                    curPos = afterComment
+                    remEnd = findLineEnd(s, curPos)
+                    j = skipHws(chars, curPos, remEnd)
+                if j < remEnd:
+                    peek = html.peekHtmlTagAt(s, j, remEnd)
+                    if peek is not None and not peek.isClose and peek.tagName in htmlItemTags:
+                        nodes.extend(trailingNodes)
+                        if j > curPos:
+                            nodes.append(RawText.fromStream(s, curPos, j))
+                        i = j
+                        curKind = None
+                        curMatch = None
+                        curHtmlTag = peek.tagName
+                        curHtmlAtLineStart = False
+                        continue
+                    break
+                nodes.extend(trailingNodes)
+                if not s.inOpaqueElement():
+                    nodes.append(RawText(text="\n"))
+                i = nextLinePos(remEnd, length)
             skipped = skipBlanksToNextListItem(
                 s,
                 i,

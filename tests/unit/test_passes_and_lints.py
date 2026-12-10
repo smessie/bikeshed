@@ -9,6 +9,7 @@ import requests
 from bikeshed import InputSource, Spec, h, retrieve
 from bikeshed import messages as m
 from bikeshed.lint.brokenLinks import brokenLinks
+from tests.unit.dom_selectors import find, findAll
 
 BASE_METADATA = """<pre class=metadata>
 Title: Pass Unit Test
@@ -126,8 +127,8 @@ Let |var| be anything.
 """
         doc, console = _preprocessSpec(body)
         with doc:
-            hAlg1 = h.find("#alg1", doc)
-            hAlg2 = h.find("#alg2", doc)
+            hAlg1 = find("#alg1", doc)
+            hAlg2 = find("#alg2", doc)
             assert hAlg1 is not None and hAlg2 is not None
             self.assertEqual(hAlg1.get("data-algorithm"), "Make a string.")
             self.assertEqual(hAlg2.get("data-algorithm"), "Make a non-string.")
@@ -157,10 +158,28 @@ Note: You <span class=allow-2119>must</span> silently allow this.
 <xmp class=idl>
 namespace Bad1 {};
 [Exposed=Window] namespace Good1 {};
+partial namespace Good1 {};
 
 interface Bad2 {};
 [Exposed=Window] interface Good2 {};
 [NoInterfaceObject] interface Good3 {};
+[LegacyNoInterfaceObject] interface GoodLegacy {};
+partial interface Good2 {};
+interface mixin GoodMixin {};
+
+callback GoodCallbackFn = undefined ();
+callback interface GoodCallbackNoConst {
+    undefined handle();
+};
+[Exposed=Window]
+callback interface GoodCallbackConst {
+    const unsigned short OK = 1;
+    undefined handle();
+};
+callback interface BadCallbackConst {
+    const unsigned short NOPE = 1;
+    undefined handle();
+};
 </xmp>
 """
         doc, console = _preprocessSpec(
@@ -175,12 +194,22 @@ interface Bad2 {};
         self.assertEqual(console.count("Example is missing an ID."), 1)
         self.assertIn("The 'Bad1' namespace is missing an [Exposed] extended attribute.", console)
         self.assertIn("The 'Bad2' interface is missing an [Exposed] extended attribute.", console)
-        # Missing-exposed lints must report the exact source lines of Bad1 and Bad2
+        self.assertIn("The 'BadCallbackConst' callback interface has constants, so it needs an [Exposed]", console)
+        # Missing-exposed lints must report exact source lines
         self.assertRegex(console, r"LINE \d+: The 'Bad1' namespace is missing an \[Exposed\]")
         self.assertRegex(console, r"LINE \d+: The 'Bad2' interface is missing an \[Exposed\]")
-        self.assertNotIn("Good1", console)
-        self.assertNotIn("Good2", console)
-        self.assertNotIn("Good3", console)
+        self.assertRegex(console, r"LINE \d+: The 'BadCallbackConst' callback interface has constants")
+        for okName in (
+            "Good1",
+            "Good2",
+            "Good3",
+            "GoodLegacy",
+            "GoodMixin",
+            "GoodCallbackFn",
+            "GoodCallbackNoConst",
+            "GoodCallbackConst",
+        ):
+            self.assertNotIn(okName, console)
 
     def test_mixed_indent_lint_ignores_opaque_and_metadata_blocks(self) -> None:
         tabLines = "\n".join("\tf" for _ in range(60))
@@ -210,6 +239,54 @@ interface Bad2 {};
         with doc:
             pass
         self.assertEqual(console, "")
+
+    def test_mixed_indent_lint_ignores_bs_opaque_in_non_markdown_and_macros(self) -> None:
+        tabLines = "\n".join("\tf" for _ in range(60))
+        body = """
+<div bs-opaque>
+  ignored inside bs-opaque
+  <div>
+    ignored inside nested div
+  </div>
+  still ignored after inner div
+</div>
+
+<div data-opaque>
+  ignored inside data-opaque
+</div>
+
+  flagged outside opaque
+
+""" + tabLines
+        # Both block-markdown (checkLine) and non-block-markdown (checkNodes) ignore bs-opaque/data-opaque.
+        for extraMeta in ("", "Markup Shorthands: markdown no"):
+            doc, console = _preprocessSpec(body, extraMeta=extraMeta)
+            with doc:
+                pass
+            self.assertEqual(console.count("Line starts with spaces, but document is tab-indented"), 1, extraMeta)
+
+        # Multi-line macro expansion also routes through IndentChecker.checkNodes().
+        macroVal = "\n".join(
+            [
+                "<div bs-opaque>",
+                "  ignored in macro",
+                "  <div>",
+                "    nested",
+                "  </div>",
+                "  still ignored",
+                "</div>",
+                "  flagged in macro",
+            ],
+        )
+        checker = h.IndentChecker(indentChar="\t", opaqueTags=h.DEFAULT_OPAQUE_ELEMENTS)
+        cfg = h.ParseConfig(
+            markdownBlock=True,
+            markdownInline=True,
+            macros={"OPAQUE-MACRO": macroVal},
+        )
+        h.initialDocumentParse("[OPAQUE-MACRO]\n", cfg, indentChecker=checker)
+        self.assertEqual(len(checker.issues), 1)
+        self.assertIn("Line starts with spaces", checker.issues[0].message)
 
     def test_broken_links_lint_with_mocked_http(self) -> None:
         body = """
@@ -290,25 +367,25 @@ class TestForceCrossorigin(unittest.TestCase):
         self.assertEqual(console, "")
         with doc:
             for eid in ("i1", "v1", "a1", "s1", "l1"):
-                el = h.find(f"#{eid}", doc)
+                el = find(f"#{eid}", doc)
                 assert el is not None
                 self.assertTrue(el.hasAttr("crossorigin"), f"#{eid} should have crossorigin")
                 self.assertEqual(el.get("crossorigin"), "")
-            canonical = h.find('link[rel="canonical"]', doc)
+            canonical = find('link[rel="canonical"]', doc)
             assert canonical is not None
             self.assertTrue(canonical.hasAttr("crossorigin"))
-            anchor = h.find("#anchor1", doc)
+            anchor = find("#anchor1", doc)
             assert anchor is not None
             self.assertFalse(anchor.hasAttr("crossorigin"))
-            i2 = h.find("#i2", doc)
+            i2 = find("#i2", doc)
             assert i2 is not None
             self.assertEqual(i2.get("crossorigin"), "use-credentials")
             for eid in ("i3", "i4"):
-                el = h.find(f"#{eid}", doc)
+                el = find(f"#{eid}", doc)
                 assert el is not None
                 self.assertFalse(el.hasAttr("crossorigin"))
                 self.assertFalse(el.hasAttr("nocrossorigin"))
-            d1 = h.find("#d1", doc)
+            d1 = find("#d1", doc)
             assert d1 is not None
             self.assertFalse(d1.hasAttr("nocrossorigin"))
 
@@ -370,7 +447,7 @@ Initial: alpha
         doc, console = _preprocessSpec(body, extraMeta="Text Macro: GRAMMAR-PART foo | bar+")
         self.assertEqual(console, "")
         with doc:
-            p1 = h.find("#p1", doc)
+            p1 = find("#p1", doc)
             assert p1 is not None
             grammarTexts = {a.textContent() for a in h.findByTag(p1, "a") if a.get("data-link-type") == "grammar"}
             self.assertTrue(
@@ -378,8 +455,8 @@ Initial: alpha
                 <= grammarTexts,
             )
             # Macro expanded inside <pre class=prod> produced grammar links, while explicit <a> did not nest links
-            skip1 = h.find("#skip1", doc)
-            skip2 = h.find("#skip2", doc)
+            skip1 = find("#skip1", doc)
+            skip2 = find("#skip2", doc)
             assert skip1 is not None and skip2 is not None
             self.assertEqual(skip1.textContent(), "a | b + c?")
             self.assertEqual(h.findByTag(skip1, "a"), [skip1])
@@ -389,10 +466,10 @@ Initial: alpha
             self.assertIn("'+' '?' '|' '*' '#' '!' ',' '&&'", p1.textContent())
 
             # xmp.prod, fenced prod, propdef, partial propdef, and descdef all get grammar links
-            p2 = h.find("#p2", doc)
+            p2 = find("#p2", doc)
             assert p2 is not None
             self.assertGreaterEqual(len([a for a in h.findByTag(p2, "a") if a.get("data-link-type") == "grammar"]), 5)
-            for td in h.findAll("td.prod", doc):
+            for td in findAll("td.prod", doc):
                 self.assertGreaterEqual(
                     len([a for a in h.findByTag(td, "a") if a.get("data-link-type") == "grammar"]),
                     3,
@@ -400,9 +477,59 @@ Initial: alpha
 
             # div.prod, span.prod, code.prod, and plain <pre> do NOT get grammar links
             for eid in ("no1", "no2", "no3", "no4"):
-                el = h.find(f"#{eid}", doc)
+                el = find(f"#{eid}", doc)
                 assert el is not None
                 self.assertEqual(h.findByTag(el, "a"), [])
+
+    def test_css_production_grammar_quoted_literals(self) -> None:
+        body = """
+<pre id=q-pre class=prod>
+'||' | '&&' | '&amp;&amp;' | '&&=' | '{2}' | '{1, 3}' | '#{1, 3}' | '|=' | '*=' | '+'? | '||'? | '&lt;||' | don't | won't
+</pre>
+
+<xmp id=q-xmp class=prod>
+'||' | '&&' | '&&=' | '{2}' | '{1, 3}' | '#{1, 3}' | '|=' | '*=' | '+'? | '||'? | ''foo'' | ''bar'' | don't | won't
+</xmp>
+
+```prod
+'||' | '{2}' | '|=' | '||'?
+```
+
+<pre class=propdef>
+Name: quoted-prop
+Value: '||' | '|=' | '{2}' | '+'? | <<'quoted-prop'>> || auto
+Initial: auto
+Applies to: all elements
+Inherited: no
+Percentages: n/a
+Computed value: specified keyword
+Animation type: discrete
+</pre>
+"""
+        doc, console = _preprocessSpec(body)
+        self.assertEqual(console, "")
+        with doc:
+            qPre = find("#q-pre", doc)
+            assert qPre is not None
+            preLinks = [a.textContent() for a in h.findByTag(qPre, "a") if a.get("data-link-type") == "grammar"]
+            self.assertEqual(preLinks, ["|"] * 9 + ["?", "|", "?", "|", "|", "|"])
+
+            qXmp = find("#q-xmp", doc)
+            assert qXmp is not None
+            xmpLinks = [a.textContent() for a in h.findByTag(qXmp, "a") if a.get("data-link-type") == "grammar"]
+            self.assertEqual(xmpLinks, ["|"] * 8 + ["?", "|", "?", "|", "|", "|", "|"])
+
+            fenced = [el for el in findAll("pre.prod", doc) if el.get("id") not in ("q-pre", "q-xmp")]
+            self.assertEqual(len(fenced), 1)
+            fencedLinks = [a.textContent() for a in h.findByTag(fenced[0], "a") if a.get("data-link-type") == "grammar"]
+            self.assertEqual(fencedLinks, ["|", "|", "|", "?"])
+
+            td = find("td.prod", doc)
+            assert td is not None
+            tdGrammar = [a.textContent() for a in h.findByTag(td, "a") if a.get("data-link-type") == "grammar"]
+            self.assertEqual(tdGrammar, ["|", "|", "|", "?", "|", "||"])
+            tdProps = [a.textContent() for a in h.findByTag(td, "a") if a.get("data-link-type") == "property"]
+            self.assertEqual(tdProps, ["<'quoted-prop'>"])
 
     def test_css_production_range_normalization_and_errors(self) -> None:
         body = """
@@ -420,13 +547,21 @@ Initial: alpha
 
 <<integer [-2, -1]>>
 
+<<integer [−2, −1]>>
+
 <<integer [-∞, 0]>>
 
+<<integer [−∞, 0]>>
+
 <<integer [-Infinity, 0]>>
+
+<<integer [−Infinity, 0]>>
 
 <<length [0, 10px]>>
 
 <<length [-20px, Infinity]>>
+
+<<length [−20px, Infinity]>>
 
 <<something [0, 20long-unit]>>
 
@@ -447,9 +582,13 @@ Initial: alpha
                 "<integer [1,∞]>",
                 "<integer [-∞,1]>",
                 "<integer [-2,-1]>",
+                "<integer [-2,-1]>",
+                "<integer [-∞,0]>",
+                "<integer [-∞,0]>",
                 "<integer [-∞,0]>",
                 "<integer [-∞,0]>",
                 "<length [0,10px]>",
+                "<length [-20px,∞]>",
                 "<length [-20px,∞]>",
                 "<something [0,20long-unit]>",
                 "<integer [0,10]>",

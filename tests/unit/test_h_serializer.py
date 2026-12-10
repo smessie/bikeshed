@@ -199,9 +199,18 @@ class TestSerializer(unittest.TestCase):
     def test_opaque_elements_preserve_whitespace_and_escape_text(self) -> None:
         pre = E.pre("  line 1 <tag>\n    line 2 & more  ", E.span("hi"))
         custom = E.customopaque("  keep   spaces  ")
-        out = _serialize([pre, custom], opaqueElements=["customopaque"])
+        bsOpaqueDiv = E.div({"bs-opaque": ""}, "\n  keep   block\n  ", E.p("inline child"), "\n")
+        nestedVoidPre = E.div(
+            E.div(
+                E.pre("line 1", E.br(), E.span("line 2", E.wbr(), "end"), E.script({"src": "x.js"})),
+            ),
+        )
+        out = _serialize([pre, custom, bsOpaqueDiv, nestedVoidPre], opaqueElements=["customopaque"])
         self.assertIn("<pre>  line 1 &lt;tag>\n    line 2 &amp; more  <span>hi</span></pre>", out)
         self.assertIn("<customopaque>  keep   spaces  </customopaque>", out)
+        self.assertIn("<div>\n  keep   block\n  <p>inline child</p>\n</div>", out)
+        # Void and raw descendants inside nested <pre> must not inherit outer block indentation.
+        self.assertIn('<pre>line 1<br><span>line 2<wbr>end</span><script src="x.js"></script></pre>', out)
 
     def test_mixed_inline_and_block_children_layout(self) -> None:
         div1 = E.div("lead ", E.em("inline"), E.p("block"), "trailing text")

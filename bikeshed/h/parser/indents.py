@@ -7,8 +7,18 @@ from dataclasses import dataclass, field
 
 from ... import messages as m
 from ... import t
-from .nodes import EndTag, ParserNode, RawText, StartTag
+from .. import elements
+from .nodes import (
+    EndTag,
+    ParserNode,
+    RawElement,
+    RawText,
+    SafeElement,
+    SelfClosedTag,
+    StartTag,
+)
 from .stream import Stream
+from .tagstack import _AUTO_CLOSE_END_TAGS, _AUTO_CLOSE_START_TAGS
 
 _MIXED_INDENT_TAB_AFTER_SPACE_RE = re.compile(r"\t* +\t")
 _SPACES_CACHE: dict[int, str] = {i: " " * i for i in range(1, 9)}
@@ -35,6 +45,11 @@ def findLineEnd(s: Stream, pos: int) -> int:
 def nextLinePos(lineEnd: int, length: int) -> int:
     """Return the index immediately after a line ending at `lineEnd` (clamped to `length`)."""
     return lineEnd + 1 if lineEnd < length else length
+
+
+def isMidLine(s: Stream, pos: int) -> bool:
+    """Return True if `pos` is strictly inside a line (not at stream start, EOF, or right after `\\n`)."""
+    return 0 < pos < s.length and s.chars[pos - 1] != "\n"
 
 
 def lineLoc(s: Stream, lineNum: int) -> str | int:
@@ -108,15 +123,54 @@ def consumeIndentAt(s: Stream, lineStart: int, indent: int, numIndents: int) -> 
     return i
 
 
+def _popMatchingTop(openTags: list[tuple[str, bool]], closeTags: tuple[str, ...]) -> int:
+    """Pop the top entry of `openTags` if its tag is in `closeTags`, returning 1 if it was opaque else 0."""
+    if openTags and openTags[-1][0] in closeTags:
+        return 1 if openTags.pop()[1] else 0
+    return 0
+
+
+def _autoCloseForStart(openTags: list[tuple[str, bool]], tag: str) -> int:
+    """Apply HTML start-tag auto-closing to `openTags`, returning the number of opaque entries popped."""
+    if not openTags or tag not in _AUTO_CLOSE_START_TAGS:
+        return 0
+    closedOpaque = 0
+    if tag in elements.AUTO_CLOSE_P_START_ELEMENTS or tag in elements.AUTO_CLOSE_P_SCOPED_START_ELEMENTS:
+        closedOpaque += _popMatchingTop(openTags, ("p",))
+    if rules := elements.AUTO_CLOSE_START_RULES.get(tag):
+        for closeTags, _ in rules:
+            closedOpaque += _popMatchingTop(openTags, closeTags)
+    return closedOpaque
+
+
+def _autoCloseForEnd(openTags: list[tuple[str, bool]], tag: str) -> int:
+    """Apply HTML end-tag auto-closing to `openTags`, returning the number of opaque entries popped."""
+    if not openTags or tag not in _AUTO_CLOSE_END_TAGS:
+        return 0
+    closedOpaque = 0
+    if tag in elements.AUTO_CLOSE_P_END_ELEMENTS:
+        closedOpaque += _popMatchingTop(openTags, ("p",))
+    if rules := elements.AUTO_CLOSE_END_RULES.get(tag):
+        for closeTags, _ in rules:
+            closedOpaque += _popMatchingTop(openTags, closeTags)
+    return closedOpaque
+
+
 @dataclass(slots=True)
 class IndentChecker:
     """Records mixed-indentation lint issues during parsing for emission afterward."""
 
     indentChar: str
-    opaqueTags: frozenset[str]
+    opaqueTags: frozenset[str] = elements.DEFAULT_OPAQUE_ELEMENTS
     issues: list[_IndentIssue] = field(default_factory=list)
     _lastCheckedStream: Stream | None = None
     _lastCheckedStart: int = -1
+
+    def __post_init__(self) -> None:
+        if not self.opaqueTags:
+            self.opaqueTags = elements.DEFAULT_OPAQUE_ELEMENTS
+        elif self.opaqueTags is not elements.DEFAULT_OPAQUE_ELEMENTS:
+            self.opaqueTags = elements.DEFAULT_OPAQUE_ELEMENTS | self.opaqueTags
 
     def _recordIssues(self, lineNum: str | int, *, wrongChar: bool, tabAfterSpace: bool) -> None:
         if wrongChar:
@@ -172,18 +226,19 @@ class IndentChecker:
         if wrongChar or tabAfterSpace:
             self._recordIssues(lineLoc(s, s.line(lineStart)), wrongChar=wrongChar, tabAfterSpace=tabAfterSpace)
 
+    def _isOpaqueStart(self, node: StartTag) -> bool:
+        """Return True if `node` opens an opaque element (matching `Spec.isOpaqueElement()`)."""
+        return node.tag in self.opaqueTags or node.hasAttr("bs-opaque")
+
     def checkNodes(self, nodes: t.Sequence[ParserNode], *, atLineStart: bool = True) -> None:
         """Walk parsed `nodes` and check indentation on non-opaque lines (used for macros and non-block mode)."""
+        openTags: list[tuple[str, bool]] = []
         opaqueDepth = 0
         for node in nodes:
-            if opaqueDepth > 0:
-                if isinstance(node, StartTag) and node.tag in self.opaqueTags:
-                    opaqueDepth += 1
-                elif isinstance(node, EndTag) and node.tag in self.opaqueTags:
-                    opaqueDepth -= 1
-                atLineStart = False
-                continue
             if isinstance(node, RawText):
+                if opaqueDepth > 0:
+                    atLineStart = False
+                    continue
                 parts = node.text.split("\n")
                 for j, part in enumerate(parts):
                     if atLineStart and part:
@@ -195,9 +250,28 @@ class IndentChecker:
                     # A zero-text RawText from a stripped source span (e.g. metadata) still moves past column 0.
                     elif part or (j == 0 and node.start != node.end):
                         atLineStart = False
-            else:
-                if isinstance(node, StartTag) and node.tag in self.opaqueTags:
+            elif isinstance(node, StartTag):
+                opaqueDepth -= _autoCloseForStart(openTags, node.tag)
+                isOp = self._isOpaqueStart(node)
+                openTags.append((node.tag, isOp))
+                if isOp:
                     opaqueDepth += 1
+                atLineStart = False
+            elif isinstance(node, EndTag):
+                tag = node.tag
+                opaqueDepth -= _autoCloseForEnd(openTags, tag)
+                for idx in range(len(openTags) - 1, -1, -1):
+                    if openTags[idx][0] == tag:
+                        for _, wasOpaque in openTags[idx:]:
+                            if wasOpaque:
+                                opaqueDepth -= 1
+                        del openTags[idx:]
+                        break
+                atLineStart = False
+            elif isinstance(node, (SelfClosedTag, RawElement, SafeElement)):
+                opaqueDepth -= _autoCloseForStart(openTags, node.tag)
+                atLineStart = False
+            else:
                 atLineStart = False
 
     def checkMacroNodes(self, nodes: t.Sequence[ParserNode], atLineStart: bool) -> None:

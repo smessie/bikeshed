@@ -7,16 +7,10 @@ import unittest
 
 from bikeshed import h
 from bikeshed.h.dom import _allAttrItems
+from bikeshed.h.index import INDEXED_ATTRS, INDEXED_BS_ATTRS, DocumentIndex, _orderKey
 from bikeshed.h.parser.nodes import StartTag, buildElementFromRawAttrs
 from bikeshed.h.parser.treebuilder import _elementFromNode
-from bikeshed.h.tree import (
-    INDEXED_ATTRS,
-    INDEXED_BS_ATTRS,
-    PROMOTED_BS_ATTRS,
-    DocumentIndex,
-    Element,
-    _orderKey,
-)
+from bikeshed.h.tree import PROMOTED_BS_ATTRS, Element
 
 # Boolean promoted bs-* attributes store a bool slot and report "" when present.
 BOOL_PROMOTED_BS_ATTRS: frozenset[str] = frozenset(
@@ -613,18 +607,12 @@ class TestElementMutationsAndInvariants(unittest.TestCase):
         self.assertIs(c1.closestAncestorTag("section", "div"), parent)
         self.assertEqual(list(c1.iterAncestors(includeSelf=True)), [c1, parent])
 
-        # removeTrailingWhitespaceSibling and fixSurroundingTypography
+        # removeTrailingWhitespaceSibling
         p = Element("p")
         code = Element("code")
         p.appendChild(code, "   ", Element("b"))
         code.removeTrailingWhitespaceSibling()
         self.assertEqual([type(c) for c in p.children], [Element, Element])
-
-        p2 = Element("p")
-        var = Element("var")
-        p2.appendChild(var, "'s value")
-        var.fixSurroundingTypography()
-        self.assertEqual(p2.children[1], "’s value")
 
 
 class TestDocumentIndexAndLifecycle(unittest.TestCase):
@@ -707,6 +695,47 @@ class TestDocumentIndexAndLifecycle(unittest.TestCase):
         # Reparenting `leaf` directly into `body` clears `_normative` and restores True
         body.appendChild(leaf)
         self.assertIsNone(leaf._normative)
+        self.assertTrue(h.isNormative(spec, leaf))  # type: ignore[arg-type]
+        assertTreeInvariants(self, root, idx)
+
+    def test_isNormative_detached_trees_never_stale(self) -> None:
+        root, _, body, idx = makeIndexedDoc()
+        spec = _DummySpec(document=root)
+
+        noteDiv = Element("div", {"class": "note"})
+        leaf = Element("span")
+        noteDiv.appendChild(leaf)
+
+        # Querying a detached subtree does not populate `_normative`
+        self.assertFalse(h.isNormative(spec, leaf))  # type: ignore[arg-type]
+        self.assertIsNone(noteDiv._normative)
+        self.assertIsNone(leaf._normative)
+
+        # Detaching from an informative detached parent reflects the new state immediately
+        leaf.remove()
+        self.assertTrue(h.isNormative(spec, leaf))  # type: ignore[arg-type]
+        self.assertIsNone(leaf._normative)
+
+        # Reparenting under a detached ancestor and mutating that ancestor's class stays accurate
+        outer = Element("section")
+        outer.appendChild(leaf)
+        self.assertTrue(h.isNormative(spec, leaf))  # type: ignore[arg-type]
+        outer.addClass("example")
+        self.assertFalse(h.isNormative(spec, leaf))  # type: ignore[arg-type]
+        leaf.addClass("normative")
+        self.assertTrue(h.isNormative(spec, leaf))  # type: ignore[arg-type]
+        leaf.removeClass("normative")
+        self.assertFalse(h.isNormative(spec, leaf))  # type: ignore[arg-type]
+
+        # Attaching the detached subtree starts caching again, and detaching clears it
+        body.appendChild(outer)
+        self.assertFalse(h.isNormative(spec, leaf))  # type: ignore[arg-type]
+        self.assertIs(outer._normative, False)
+        self.assertIs(leaf._normative, False)
+        outer.remove()
+        self.assertIsNone(outer._normative)
+        self.assertIsNone(leaf._normative)
+        outer.removeClass("example")
         self.assertTrue(h.isNormative(spec, leaf))  # type: ignore[arg-type]
         assertTreeInvariants(self, root, idx)
 

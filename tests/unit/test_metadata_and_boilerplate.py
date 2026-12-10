@@ -8,9 +8,13 @@ from unittest import mock
 
 from bikeshed import InputSource, Spec, boilerplate, doctypes, fingerprinting, h, metadata, repository, retrieve, t
 from bikeshed import messages as m
+from bikeshed.boilerplate import core as boilerplateCore
 from bikeshed.h.dom import E
-from bikeshed.h.tree import DocumentIndex, Element
-from bikeshed.metadata import parsers
+from bikeshed.h.index import DocumentIndex
+from bikeshed.h.tree import Element
+from bikeshed.metadata import keys, parsers
+from bikeshed.unset import UNSET
+from tests.unit.dom_selectors import find, findAll
 
 
 def _preprocessSpec(bsText: str) -> tuple[Spec, str]:
@@ -34,153 +38,60 @@ class TestParseEditor(unittest.TestCase):
     """Covers editor metadata parsing permutations (formerly manual tests metadata001-011, metadata013)."""
 
     def test_editor_permutations(self) -> None:
-        cases: list[tuple[str, dict[str, str | None]]] = [
-            (
-                "Example Editor",
-                {"name": "Example Editor", "w3cid": None, "org": None, "orglink": None, "link": None, "email": None},
-            ),
-            (
-                "Example Editor, Company",
-                {
-                    "name": "Example Editor",
-                    "w3cid": None,
-                    "org": "Company",
-                    "orglink": None,
-                    "link": None,
-                    "email": None,
-                },
-            ),
-            (
-                "Example Editor, http://example.com",
-                {
-                    "name": "Example Editor",
-                    "w3cid": None,
-                    "org": None,
-                    "orglink": None,
-                    "link": "http://example.com",
-                    "email": None,
-                },
-            ),
-            (
-                "Example Editor, foo@example.com",
-                {
-                    "name": "Example Editor",
-                    "w3cid": None,
-                    "org": None,
-                    "orglink": None,
-                    "link": None,
-                    "email": "foo@example.com",
-                },
-            ),
+        cases: list[tuple[str, parsers.Editor]] = [
+            ("Example Editor", parsers.Editor(name="Example Editor")),
+            ("Example Editor, Company", parsers.Editor(name="Example Editor", org="Company")),
+            ("Example Editor, http://example.com", parsers.Editor(name="Example Editor", link="http://example.com")),
+            ("Example Editor, foo@example.com", parsers.Editor(name="Example Editor", email="foo@example.com")),
             (
                 "Example Editor, http://example.com, foo@example.com",
-                {
-                    "name": "Example Editor",
-                    "w3cid": None,
-                    "org": None,
-                    "orglink": None,
-                    "link": "http://example.com",
-                    "email": "foo@example.com",
-                },
+                parsers.Editor(name="Example Editor", link="http://example.com", email="foo@example.com"),
             ),
             (
                 "Example Editor, foo@example.com, http://example.com",
-                {
-                    "name": "Example Editor",
-                    "w3cid": None,
-                    "org": None,
-                    "orglink": None,
-                    "link": "http://example.com",
-                    "email": "foo@example.com",
-                },
+                parsers.Editor(name="Example Editor", link="http://example.com", email="foo@example.com"),
             ),
             (
                 "Example Editor, Company, http://example.com",
-                {
-                    "name": "Example Editor",
-                    "w3cid": None,
-                    "org": "Company",
-                    "orglink": None,
-                    "link": "http://example.com",
-                    "email": None,
-                },
+                parsers.Editor(name="Example Editor", org="Company", link="http://example.com"),
             ),
             (
                 "Example Editor, Company, foo@example.com",
-                {
-                    "name": "Example Editor",
-                    "w3cid": None,
-                    "org": "Company",
-                    "orglink": None,
-                    "link": None,
-                    "email": "foo@example.com",
-                },
+                parsers.Editor(name="Example Editor", org="Company", email="foo@example.com"),
             ),
             (
                 "Example Editor, Company, http://example.com, foo@example.com",
-                {
-                    "name": "Example Editor",
-                    "w3cid": None,
-                    "org": "Company",
-                    "orglink": None,
-                    "link": "http://example.com",
-                    "email": "foo@example.com",
-                },
+                parsers.Editor(
+                    name="Example Editor",
+                    org="Company",
+                    link="http://example.com",
+                    email="foo@example.com",
+                ),
             ),
             (
                 "Example Editor, Company, foo@example.com, http://example.com",
-                {
-                    "name": "Example Editor",
-                    "w3cid": None,
-                    "org": "Company",
-                    "orglink": None,
-                    "link": "http://example.com",
-                    "email": "foo@example.com",
-                },
+                parsers.Editor(
+                    name="Example Editor",
+                    org="Company",
+                    link="http://example.com",
+                    email="foo@example.com",
+                ),
             ),
             (
                 "Example Editor, Company http://example.com/company",
-                {
-                    "name": "Example Editor",
-                    "w3cid": None,
-                    "org": "Company",
-                    "orglink": "http://example.com/company",
-                    "link": None,
-                    "email": None,
-                },
+                parsers.Editor(name="Example Editor", org="Company", orglink="http://example.com/company"),
             ),
             (
                 'Example Editor, <a href="http://example.com/company">Company</a>',
-                {
-                    "name": "Example Editor",
-                    "w3cid": None,
-                    "org": '<a href="http://example.com/company">Company</a>',
-                    "orglink": None,
-                    "link": None,
-                    "email": None,
-                },
+                parsers.Editor(name="Example Editor", org='<a href="http://example.com/company">Company</a>'),
             ),
             (
                 "Example Editor 12345, Megacorp, test@example.test",
-                {
-                    "name": "Example Editor",
-                    "w3cid": "12345",
-                    "org": "Megacorp",
-                    "orglink": None,
-                    "link": None,
-                    "email": "test@example.test",
-                },
+                parsers.Editor(name="Example Editor", w3cid="12345", org="Megacorp", email="test@example.test"),
             ),
             (
                 "Example Editor, Megacorp, w3cid 67890",
-                {
-                    "name": "Example Editor",
-                    "w3cid": "67890",
-                    "org": "Megacorp",
-                    "orglink": None,
-                    "link": None,
-                    "email": None,
-                },
+                parsers.Editor(name="Example Editor", w3cid="67890", org="Megacorp"),
             ),
         ]
         for raw, expected in cases:
@@ -193,6 +104,35 @@ class TestParseEditor(unittest.TestCase):
             res = parsers.parseEditor("Editor", "Name, Org1, Org2, Org3", 1)
         self.assertEqual(res, [])
         self.assertIn("'Editor' format is", buf.getvalue())
+
+    def test_typed_translation_editor_term_previous_version_and_toc_depth(self) -> None:
+        self.assertEqual(
+            parsers.parseTranslation("Translation", "ja https://example.jp, name Japanese, native-name 日本語", 1),
+            [parsers.Translation(langCode="ja", url="https://example.jp", name="Japanese", nativeName="日本語")],
+        )
+        self.assertEqual(
+            parsers.parseEditorTerm("Editor Term", "Author, Authors", 1),
+            parsers.EditorTerm(singular="Author", plural="Authors"),
+        )
+        self.assertEqual(
+            parsers.parsePreviousVersion("Previous Version", "https://example.com/v1", 1),
+            [parsers.PreviousVersionUrl("https://example.com/v1")],
+        )
+        self.assertEqual(
+            parsers.parsePreviousVersion("Previous Version", "from biblio", 1),
+            [parsers.PreviousVersionBiblio(None)],
+        )
+        self.assertEqual(
+            parsers.parsePreviousVersion("Previous Version", "from biblio foo-1", 1),
+            [parsers.PreviousVersionBiblio("foo-1")],
+        )
+        self.assertIsNone(metadata.MetadataManager().maxToCDepth)
+        self.assertIsNone(parsers.parseMaxToCDepth("Max ToC Depth", "none", 1))
+        self.assertEqual(parsers.parseMaxToCDepth("Max ToC Depth", "3", 1), 3)
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
+            self.assertIs(parsers.parseMaxToCDepth("Max ToC Depth", "9", 1), UNSET)
+        self.assertIn("Max ToC Depth", buf.getvalue())
 
     def test_editor_rendering_in_metadata_section(self) -> None:
         bs = """<h1>Foo</h1>
@@ -210,7 +150,7 @@ Editor: Editor Two, <a href="http://example.com/company">Company</a>
         doc, console = _preprocessSpec(bs)
         with doc:
             self.assertEqual(console, "")
-            dds = h.findAll("div[data-fill-with=spec-metadata] dd.editor", doc)
+            dds = findAll("div[data-fill-with=spec-metadata] dd.editor", doc)
             self.assertEqual(len(dds), 2)
             self.assertEqual(dds[0].get("data-editor-id"), "12345")
             html0 = h.innerHTML(dds[0])
@@ -240,7 +180,7 @@ Abstract: Test multi-line metadatas.
  And second line in the second paragraph.
 </pre>
 """
-        md = metadata.parse(text)
+        md = metadata.resolve(metadata.parse(text))
         self.assertEqual(
             md.abstract,
             [
@@ -254,10 +194,376 @@ Abstract: Test multi-line metadatas.
         doc, console = _preprocessSpec(text)
         with doc:
             self.assertEqual(console, "")
-            absPs = h.findAll("div[data-fill-with=abstract] p", doc)
+            absPs = findAll("div[data-fill-with=abstract] p", doc)
             self.assertEqual(len(absPs), 2)
             self.assertIn("Second line of the paragraph.", absPs[0].textContent())
             self.assertIn("And second line in the second paragraph.", absPs[1].textContent())
+
+    def test_known_keys_lowercase_lookup_and_display_names(self) -> None:
+        for normKey, mdSpec in keys.KNOWN_KEYS.items():
+            self.assertEqual(normKey, normKey.lower())
+            self.assertEqual(normKey, mdSpec.humanName.lower())
+
+        # Case-insensitive parsing (including acronyms, HTML tags, and lowercase multiline keys)
+        text = """<pre class=metadata>
+title: Case Insensitive Keys
+shortname: case-test
+group: test
+status: LS
+ed: https://example.com/ed
+canonical url: https://example.com/canon
+USE <I> AUTOLINKS: yes
+wpt display: closed
+inline github issues: title
+prepare for tr: yes
+max toc depth: 3
+editor: Example Editor
+abstract: First paragraph.
+
+  Second paragraph.
+</pre>
+"""
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            layer = metadata.parse(text)
+        self.assertEqual(buf.getvalue(), "")
+        md = metadata.resolve(layer)
+        self.assertEqual(md.ED, "https://example.com/ed")
+        self.assertEqual(md.canonicalURL, "https://example.com/canon")
+        self.assertTrue(md.useIAutolinks)
+        self.assertEqual(md.wptDisplay, "closed")
+        self.assertEqual(md.inlineGithubIssues, "title")
+        self.assertTrue(md.prepTR)
+        self.assertEqual(md.maxToCDepth, 3)
+        self.assertEqual(md.abstract, ["First paragraph.", "", "Second paragraph."])
+        # allData stores canonical humanName; values/explicitAttrs store canonical attrNames
+        self.assertEqual(layer.allData["Use <i> Autolinks"], ["yes"])
+        self.assertEqual(layer.allData["WPT Display"], ["closed"])
+        self.assertEqual(layer.allData["Canonical URL"], ["https://example.com/canon"])
+        self.assertIn("useIAutolinks", layer.values)
+        self.assertIn("inlineGithubIssues", layer.values)
+        self.assertIn("useIAutolinks", md.explicitAttrs)
+
+        # CLI --md-* overrides work for lowercase acronyms and multi-word keys
+        cliMd = metadata.fromCommandLine(
+            [
+                "--md-ed=https://example.com/cli-ed",
+                "--md-url=https://example.com/cli-url",
+                "--md-wpt-display=open",
+                "--md-max-toc-depth=2",
+            ],
+        )
+        self.assertEqual(cliMd.values["ED"], "https://example.com/cli-url")
+        self.assertEqual(cliMd.values["wptDisplay"], "open")
+        self.assertEqual(cliMd.values["maxToCDepth"], 2)
+        merged = metadata.resolve(layer, cliMd)
+        self.assertEqual(merged.ED, "https://example.com/cli-url")
+        self.assertEqual(merged.wptDisplay, "open")
+        self.assertEqual(merged.maxToCDepth, 2)
+
+    def test_metadata_error_messages_preserve_display_text(self) -> None:
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            md = metadata.MetadataLayer()
+            md.addData("wpt display", "bogus")
+            md.addData("use <i> autolinks", "bogus")
+            md.addData("cg maturity", "bogus")
+            md.addData("indent", "not-an-int")
+            md.addData("<!-- WPT Path Prefix", "/foo/")
+            md.addData("myCustomKey", "val")
+        out = buf.getvalue()
+        self.assertIn("WPT Display metadata only accepts", out)
+        self.assertIn("The Use <i> Autolinks field must be", out)
+        self.assertIn("CG Maturity metadata only accepts", out)
+        self.assertIn("Error while parsing 'Indent' metadata value:", out)
+        self.assertIn('Unknown metadata key "<!-- WPT Path Prefix".', out)
+        self.assertIn('Unknown metadata key "myCustomKey".', out)
+
+    def test_html_comments_in_metadata_blocks(self) -> None:
+        text = "\n".join(
+            [
+                "<pre class=metadata>",
+                "<!-- Top-level comment -->",
+                "<!---->",
+                "Title: Comment Test",
+                "<!-- Single-line comment with colon: and trailing spaces -->   ",
+                "Shortname: comment-test",
+                "<!--",
+                "Status: IGNORED",
+                "Group: ignored",
+                "  <!-- nested-looking start is ignored until next end -->",
+                "Status: LS",
+                "Group: test",
+                "ED: https://example.com/comment-test",
+                "Editor: Example Editor",
+                "Abstract: <!-- inline comment --> First line.",
+                "<!-- Unindented comment inside multiline continuation is stripped -->",
+                "  <!-- Indented comment is kept as part of the continuation value -->",
+                "  Second line <!-- kept literal --> here.",
+                "!Link: https://example.com/?resolution=--->open",
+                "</pre>",
+                "",
+            ],
+        )
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            md = metadata.resolve(metadata.parse(text))
+        self.assertEqual(buf.getvalue(), "")
+        self.assertEqual(md.title, "Comment Test")
+        self.assertEqual(md.rawStatus, "LS")
+        self.assertEqual(md.rawGroup, "test")
+        self.assertEqual(
+            md.abstract,
+            [
+                "<!-- inline comment --> First line.",
+                "<!-- Indented comment is kept as part of the continuation value -->",
+                "Second line <!-- kept literal --> here.",
+            ],
+        )
+        self.assertEqual(md.otherMetadata["Link"], ["https://example.com/?resolution=--->open"])
+
+    def test_html_comments_in_metadata_strict_errors_and_edges(self) -> None:
+        # 1. `<!--` not at column 0 (either inline or indented) is literal, not a metadata comment
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            metadata.parse("<pre class=metadata>\nFoo <!--: bar baz -->\n</pre>\n")
+        self.assertIn('Unknown metadata key "Foo <!--".', buf.getvalue())
+
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            metadata.parse("<pre class=metadata>\n  <!-- indented comment at top -->\n</pre>\n")
+        self.assertIn("Incorrectly formatted metadata line:", buf.getvalue())
+
+        # 2. Single-line comment with trailing text after first `-->` errors and closes the comment
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            md = metadata.resolve(
+                metadata.parse(
+                    "\n".join(
+                        [
+                            "<pre class=metadata>",
+                            "<!-- a --> Title: Not Parsed",
+                            "<!-- one --> <!-- two -->",
+                            "Shortname: after-errors",
+                            "</pre>",
+                            "",
+                        ],
+                    ),
+                ),
+            )
+        out = buf.getvalue()
+        self.assertEqual(out.count("Significant text isn't allowed after '-->'"), 2)
+        self.assertIn("LINE 2:", out)
+        self.assertIn("LINE 3:", out)
+        self.assertIsNone(md.title)
+        self.assertEqual(md.displayShortname, "after-errors")
+
+        # 3. Multi-line comment with trailing text on closing line errors and closes the comment
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            md = metadata.resolve(
+                metadata.parse(
+                    "\n".join(
+                        [
+                            "<pre class=metadata>",
+                            "<!--",
+                            "body --> trailing",
+                            "Title: Still Parsed",
+                            "</pre>",
+                            "",
+                        ],
+                    ),
+                ),
+            )
+        out = buf.getvalue()
+        self.assertIn("LINE 3: Significant text isn't allowed after '-->'", out)
+        self.assertEqual(md.title, "Still Parsed")
+
+        # 4. `<!-->` and `<!--->` do not overlap/self-close; they wait for a real `-->`
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            md = metadata.resolve(
+                metadata.parse(
+                    "\n".join(
+                        [
+                            "<pre class=metadata>",
+                            "<!-->",
+                            "Title: Inside Comment",
+                            "-->",
+                            "<!--->",
+                            "Shortname: Inside Comment",
+                            "-->",
+                            "Group: real-group",
+                            "</pre>",
+                            "",
+                        ],
+                    ),
+                ),
+            )
+        self.assertEqual(buf.getvalue(), "")
+        self.assertIsNone(md.title)
+        self.assertIsNone(md.displayShortname)
+        self.assertEqual(md.rawGroup, "real-group")
+
+        # 5. Unclosed comment reports the opening line and does not bleed into a later block
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            md = metadata.resolve(
+                metadata.parse(
+                    "\n".join(
+                        [
+                            "<pre class=metadata>",
+                            "Title: Block 1",
+                            "<!-- unclosed",
+                            "Shortname: swallowed",
+                            "</pre>",
+                            "<pre class=metadata>",
+                            "Group: block2",
+                            "</pre>",
+                            "",
+                        ],
+                    ),
+                ),
+            )
+        out = buf.getvalue()
+        self.assertIn("LINE 3: Unclosed HTML comment in metadata block.", out)
+        self.assertEqual(md.title, "Block 1")
+        self.assertIsNone(md.displayShortname)
+        self.assertEqual(md.rawGroup, "block2")
+
+    def test_sparse_metadata_layers_and_reset_metadata(self) -> None:
+        # 0. Built-in seeded flags are populated by resolve() without marking them as explicitAttrs.
+        bareDefaults = metadata.resolve()
+        self.assertTrue("css" in bareDefaults.markupShorthands)
+        self.assertTrue("mixed-indents" in bareDefaults.complainAbout)
+        self.assertEqual(bareDefaults.explicitAttrs, set())
+
+        # 1. Pre-seeded BoolSet defaults in _DEFAULT_LAYER do not clobber lower layers.
+        defaults = metadata.fromJson(
+            '{"Markup Shorthands": "css no, dfn no", "Complain About": "mixed-indents no", "Boilerplate": "footer off"}',
+            source="defaults",
+        )
+        docLayer = metadata.MetadataLayer()
+        docLayer.addData("Markup Shorthands", "markdown yes")
+        docLayer.addData("Complain About", "broken-links yes")
+        resolved = metadata.resolve(defaults, docLayer)
+        self.assertFalse("css" in resolved.markupShorthands)
+        self.assertFalse("dfn" in resolved.markupShorthands)
+        self.assertTrue("biblio" in resolved.markupShorthands)
+        self.assertTrue("markdown-inline" in resolved.markupShorthands)
+        self.assertFalse("mixed-indents" in resolved.complainAbout)
+        self.assertTrue("broken-links" in resolved.complainAbout)
+        self.assertFalse("footer" in resolved.boilerplate)
+        self.assertTrue("header" in resolved.boilerplate)
+
+        # 2. Reset Metadata resets BoolSets to bare empty (dropping built-in seeded entries, keeping default polarity).
+        resetLayer = metadata.MetadataLayer()
+        resetLayer.addData("Markup Shorthands", "markdown yes")
+        resetLayer.addData("Complain About", "broken-links yes")
+        resetLayer.addData("Reset Metadata", "Markup Shorthands, Complain About, Boilerplate")
+        resetResolved = metadata.resolve(defaults, resetLayer)
+        self.assertEqual(
+            {k for k, v in resetResolved.markupShorthands.items() if v},
+            {"markdown-inline"},
+        )
+        self.assertFalse("biblio" in resetResolved.markupShorthands)
+        self.assertEqual(
+            {k for k, v in resetResolved.complainAbout.items() if v},
+            {"broken-links"},
+        )
+        self.assertFalse("mixed-indents" in resetResolved.complainAbout)
+        self.assertTrue(resetResolved.boilerplate.default)
+        self.assertTrue("footer" in resetResolved.boilerplate)
+
+        # 3. Reset Metadata clears prior layers for lists, dicts, Link Defaults, custom !keys, and scalars (incl. synonyms),
+        #    while preserving all entries written within the resetting layer regardless of line order.
+        base = metadata.MetadataLayer()
+        base.addData("Editor", "Base Editor")
+        base.addData("Text Macro", "FOO base")
+        base.addData("Highlight Grammar", "foo base.json")
+        base.addData("Translate IDs", "old-a new-a")
+        base.addData("Link Defaults", "spec-a (dfn) widget")
+        base.addData("!Participate", "https://example.com/old")
+        base.addData("!Keep", "still-here")
+        base.addData("Indent", "2")
+        base.addData("ED", "https://example.com/ed")
+
+        override = metadata.MetadataLayer()
+        override.addData("Editor", "New Editor One")
+        override.addData("Reset Metadata", "Editor, Text Macro, Highlight Grammar, Translate IDs")
+        override.addData("Reset Metadata", "Link Defaults, !Participate, Indent, URL")
+        override.addData("Editor", "New Editor Two")
+        override.addData("!Participate", "https://example.com/new")
+
+        afterReset = metadata.resolve(base, override)
+        self.assertEqual(
+            afterReset.editors,
+            [parsers.Editor(name="New Editor One"), parsers.Editor(name="New Editor Two")],
+        )
+        self.assertEqual(afterReset.customTextMacros, [])
+        self.assertEqual(afterReset.highlightGrammars, {})
+        self.assertEqual(afterReset.translateIDs, {})
+        self.assertEqual(dict(afterReset.linkDefaults), {})
+        self.assertEqual(afterReset.otherMetadata, {"Keep": ["still-here"], "Participate": ["https://example.com/new"]})
+        self.assertEqual(afterReset.indent, 4)
+        self.assertNotIn("indent", afterReset.explicitAttrs)
+        self.assertIsNone(afterReset.ED)
+
+        # 4. merge() is associative when an intermediate layer resets Markup Shorthands.
+        cli = metadata.fromCommandLine(["--md-markup-shorthands=css yes"])
+        left = metadata.resolve(metadata.merge(defaults, resetLayer), cli)
+        right = metadata.resolve(defaults, metadata.merge(resetLayer, cli))
+        self.assertEqual(dict(left.markupShorthands), dict(right.markupShorthands))
+        self.assertEqual(
+            {k for k, v in left.markupShorthands.items() if v},
+            {"markdown-inline", "css"},
+        )
+
+        # 5. Link Defaults appends per-key entries without aliasing source layers; Translate IDs merges flat dicts.
+        extraLinks = metadata.MetadataLayer()
+        extraLinks.addData("Link Defaults", "spec-b (dfn) widget")
+        extraLinks.addData("Translate IDs", "old-b new-b")
+        mergedLinks = metadata.resolve(base, extraLinks)
+        self.assertEqual(
+            mergedLinks.linkDefaults["widget"],
+            [("spec-a", "dfn", None, None), ("spec-b", "dfn", None, None)],
+        )
+        self.assertEqual(base.values["linkDefaults"]["widget"], [("spec-a", "dfn", None, None)])
+        self.assertEqual(mergedLinks.translateIDs, {"old-a": "new-a", "old-b": "new-b"})
+
+        # 6. Invalid scalar values do not clobber lower layers, while explicit None values do.
+        validBase = metadata.MetadataLayer()
+        validBase.addData("Max ToC Depth", "3")
+        validBase.addData("Dark Mode", "no")
+        validBase.addData("Tracking Vector Image", "https://example.com/pixel.png")
+
+        badOverride = metadata.MetadataLayer()
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            badOverride.addData("Max ToC Depth", "99")
+            badOverride.addData("Dark Mode", "maybe-not")
+        kept = metadata.resolve(validBase, badOverride)
+        self.assertEqual(kept.maxToCDepth, 3)
+        self.assertFalse(kept.darkMode)
+
+        explicitNone = metadata.MetadataLayer()
+        explicitNone.addData("Max ToC Depth", "none")
+        explicitNone.addData("Tracking Vector Image", "none")
+        cleared = metadata.resolve(validBase, explicitNone)
+        self.assertIsNone(cleared.maxToCDepth)
+        self.assertIsNone(cleared.trackingVectorImage)
+
+        # 7. Reset Metadata validates empty, bare `!`, self-reset, and unknown key names.
+        errBuf = io.StringIO()
+        with m.newMessageState(fh=errBuf, printMode="plain", dieOn="nothing", printOn="everything"):
+            badReset = metadata.MetadataLayer()
+            badReset.addData("Reset Metadata", "  , ")
+            badReset.addData("Reset Metadata", "!, Reset Metadata, Bogus Key")
+        errOut = errBuf.getvalue()
+        self.assertIn("Reset Metadata requires at least one metadata key name.", errOut)
+        self.assertIn('Empty custom metadata key "!" in Reset Metadata.', errOut)
+        self.assertIn("'Reset Metadata' cannot reset itself.", errOut)
+        self.assertIn('Unknown metadata key "Bogus Key" in Reset Metadata.', errOut)
 
     def test_custom_admonition_classes_from_metadata(self) -> None:
         text = """<pre class=metadata>
@@ -303,7 +609,7 @@ Advisement: A custom advisement.
             # Custom issues get auto-generated IDs, self-links, remote issue links,
             # ISSUE: heading markers, and populate the Issues Index + metadata link.
             self.assertIn(("Inline In Spec", "#issues-index"), doc.md.issues)
-            issuesHeading = h.find("#issues-index", doc)
+            issuesHeading = find("#issues-index", doc)
             assert issuesHeading is not None
             issuesIndexDiv = issuesHeading.nextSiblingElement()
             assert issuesIndexDiv is not None
@@ -325,17 +631,17 @@ Advisement: A custom advisement.
 
     def test_admonition_class_metadata_validation(self) -> None:
         # Leading/trailing whitespace is stripped; valid HTML class tokens pass.
-        self.assertEqual(parsers.parseHtmlClass("Issue Class", "  XXX  ", None, default="issue"), "XXX")
-        self.assertEqual(parsers.parseHtmlClass("Note Class", "my_note:2", None, default="note"), "my_note:2")
+        self.assertEqual(parsers.parseHtmlClass("Issue Class", "  XXX  ", None), "XXX")
+        self.assertEqual(parsers.parseHtmlClass("Note Class", "my_note:2", None), "my_note:2")
 
-        # Empty, multi-token, control-char, and noncharacter values fail and fall back to default.
+        # Empty, multi-token, control-char, and noncharacter values fail and return UNSET.
         for badVal in ("", "   ", "two classes", "tab\there", "ctrl\x07char", "nonchar\ufdd0"):
             with self.subTest(badVal=repr(badVal)):
                 buf = io.StringIO()
                 with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
-                    parsed = parsers.parseHtmlClass("Issue Class", badVal, lineNum=5, default="issue")
+                    parsed = parsers.parseHtmlClass("Issue Class", badVal, lineNum=5)
                     fatalCount = m.state.categoryCounts["fatal"]
-                self.assertEqual(parsed, "issue")
+                self.assertIs(parsed, UNSET)
                 self.assertEqual(fatalCount, 1)
                 self.assertIn("must be a single valid HTML class name", buf.getvalue())
 
@@ -352,7 +658,7 @@ Advisement: A custom advisement.
         )
         buf = io.StringIO()
         with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
-            md = metadata.parse(badMeta)
+            md = metadata.resolve(metadata.parse(badMeta))
             fatalCount = m.state.categoryCounts["fatal"]
         self.assertEqual(md.noteClass, "note")
         self.assertEqual(md.issueClass, "issue")
@@ -384,11 +690,11 @@ Editor: Example Editor
         doc, console = _preprocessSpec(bs)
         with doc:
             self.assertEqual(console, "")
-            p = h.find("#macros", doc)
+            p = find("#macros", doc)
             assert p is not None
             self.assertEqual(p.textContent(), "foo-2.1 / 2.1")
 
-            metaDl = h.find("div[data-fill-with=spec-metadata] dl", doc)
+            metaDl = find("div[data-fill-with=spec-metadata] dl", doc)
             assert metaDl is not None
             dtTexts = [dt.textContent().rstrip(":") for dt in h.findByTag(metaDl, "dt")]
             self.assertEqual(dtTexts, ["This version", "Editor", "Foo", "Bar", "Baz", "Aaa", "Zzz"])
@@ -429,14 +735,14 @@ Introduction {#intro}
         doc, console = _preprocessSpec(bs)
         with doc:
             self.assertEqual(console, "")
-            metaDl = h.find("div[data-fill-with=spec-metadata] dl", doc)
+            metaDl = find("div[data-fill-with=spec-metadata] dl", doc)
             assert metaDl is not None
             dtTexts = [dt.textContent().rstrip(":") for dt in h.findByTag(metaDl, "dt")]
             self.assertEqual(dtTexts, ["Version History", "Bar", "This version", "Bar2", "Baz"])
             # Check mixed inline elements and section link in Bar
             barDd = metaDl.elementChildren()[4]
             self.assertEqual(barDd.tag, "dd")
-            inlines = h.findAll("a, b", barDd)
+            inlines = findAll("a, b", barDd)
             self.assertEqual([c.tag for c in inlines], ["a", "b", "b"])
             self.assertEqual(inlines[0].get("href"), "#intro")
 
@@ -457,10 +763,10 @@ Editor: Example Editor
         doc, console = _preprocessSpec(bsEd)
         with doc:
             self.assertEqual(console, "")
-            canon = h.find("link[rel=canonical]", doc)
+            canon = find("link[rel=canonical]", doc)
             assert canon is not None
             self.assertEqual(canon.get("href"), "https://example.com/TR/foo")
-            self.assertIn("Latest published version:", h.find("div[data-fill-with=spec-metadata]", doc).textContent())  # type: ignore[union-attr]
+            self.assertIn("Latest published version:", find("div[data-fill-with=spec-metadata]", doc).textContent())  # type: ignore[union-attr]
 
         # WD with Canonical URL: ED
         bsWd = """<pre class=metadata>
@@ -479,10 +785,10 @@ Editor: Example Editor
 """
         docWd, _ = _preprocessSpec(bsWd)
         with docWd:
-            canon = h.find("link[rel=canonical]", docWd)
+            canon = find("link[rel=canonical]", docWd)
             assert canon is not None
             self.assertEqual(canon.get("href"), "http://example.com/foo")
-            metaText = h.find("div[data-fill-with=spec-metadata]", docWd).textContent()  # type: ignore[union-attr]
+            metaText = find("div[data-fill-with=spec-metadata]", docWd).textContent()  # type: ignore[union-attr]
             self.assertIn("Editor's Draft:", metaText)
             self.assertIn("https://www.w3.org/TR/1970/WD-foo-1-19700101/", metaText)
 
@@ -503,10 +809,10 @@ Editor: Example Editor
 """
         docUn, _ = _preprocessSpec(bsUnleveled)
         with docUn:
-            canon = h.find("link[rel=canonical]", docUn)
+            canon = find("link[rel=canonical]", docUn)
             assert canon is not None
             self.assertEqual(canon.get("href"), "http://example.com/")
-            metaText = h.find("div[data-fill-with=spec-metadata]", docUn).textContent()  # type: ignore[union-attr]
+            metaText = find("div[data-fill-with=spec-metadata]", docUn).textContent()  # type: ignore[union-attr]
             self.assertIn("https://www.w3.org/TR/1970/WD-foo-19700101/", metaText)
 
     def test_multiple_metadata_blocks_and_late_metadata_error(self) -> None:
@@ -589,7 +895,7 @@ Body text.
             def utcnow(cls) -> t.Self:
                 return cls(fakeToday.year, fakeToday.month, fakeToday.day)
 
-        with mock.patch.object(boilerplate, "datetime", _FixedDatetime):
+        with mock.patch.object(boilerplateCore, "datetime", _FixedDatetime):
             doc, console = _preprocessSpec(bs)
         with doc:
             self.assertEqual(console, "")
@@ -656,7 +962,7 @@ Editor: Example Editor
 """ + self.BIBLIO_BLOCK
         doc, console = _preprocessSpec(bs)
         with doc:
-            prevLinks = [a.get("href") or "" for a in h.findAll("div[data-fill-with=spec-metadata] a[rel=prev]", doc)]
+            prevLinks = [a.get("href") or "" for a in findAll("div[data-fill-with=spec-metadata] a[rel=prev]", doc)]
         return prevLinks, console
 
     def test_previous_version_biblio_resolution(self) -> None:
@@ -737,21 +1043,21 @@ class TestTrackingVector(unittest.TestCase):
     def test_tracking_vector_options(self) -> None:
         # Default SVG sprite + <use>
         body = self._runFingerprint()
-        self.assertIsNotNone(h.find("svg defs path#b732b3fe", body))
-        link = h.find("p > a.fingerprinting-vector", body)
+        self.assertIsNotNone(find("svg defs path#b732b3fe", body))
+        link = find("p > a.fingerprinting-vector", body)
         assert link is not None
-        useEl = h.find("svg > use", link)
+        useEl = find("svg > use", link)
         assert useEl is not None
         self.assertEqual(useEl.get("href"), "#b732b3fe")
 
         # Tracking Vector Class: none disables injection entirely
         bodyOff = self._runFingerprint(trackingVectorClass=None)
-        self.assertIsNone(h.find("a", bodyOff))
-        self.assertIsNone(h.find("svg", bodyOff))
+        self.assertIsNone(find("a", bodyOff))
+        self.assertIsNone(find("svg", bodyOff))
 
         # Custom class name
         bodyCls = self._runFingerprint(trackingVectorClass="foo")
-        self.assertIsNotNone(h.find("p > a.foo", bodyCls))
+        self.assertIsNotNone(find("p > a.foo", bodyCls))
 
         # Custom image URL + dimensions + alt text -> <img> and no hidden SVG sprite
         bodyImg = self._runFingerprint(
@@ -760,8 +1066,8 @@ class TestTrackingVector(unittest.TestCase):
             trackingVectorImageHeight="100",
             trackingVectorAltText="You're welcome!",
         )
-        self.assertIsNone(h.find("svg", bodyImg))
-        img = h.find("p > a > img", bodyImg)
+        self.assertIsNone(find("svg", bodyImg))
+        img = find("p > a > img", bodyImg)
         assert img is not None
         self.assertEqual(img.get("src"), "https://xanthir.com/pony")
         self.assertEqual(img.get("width"), "100")
@@ -770,7 +1076,7 @@ class TestTrackingVector(unittest.TestCase):
 
         # Custom title with HTML/script is safely serialized as escaped text in <title>
         bodyTitle = self._runFingerprint(trackingVectorTitle='Custom <script>alert("xss")</script>.')
-        titleEl = h.find("p > a > svg > title", bodyTitle)
+        titleEl = find("p > a > svg > title", bodyTitle)
         assert titleEl is not None
         self.assertEqual(titleEl.textContent(), 'Custom <script>alert("xss")</script>.')
         self.assertIn("&lt;script&gt;", h.innerHTML(titleEl))
@@ -779,10 +1085,15 @@ class TestTrackingVector(unittest.TestCase):
 class TestCGRedesign(unittest.TestCase):
     """Covers W3C Community Group spec redesign (CG-LIVING / CG-SNAPSHOT) behavior."""
 
-    def _makeDoc(self, statusName: str = "CG-LIVING", groupName: str = "WICG") -> tuple[object, Element, Element]:
+    def _makeDoc(
+        self,
+        statusName: str = "CG-LIVING",
+        groupName: str = "WICG",
+        extra: t.Sequence[tuple[str, str]] = (),
+    ) -> tuple[object, Element, Element]:
         org = doctypes.Org("W3C")
-        group = doctypes.Group(groupName, privSec=False, org=org, type="cg")
-        status = doctypes.Status(statusName, statusName, org=org)
+        group = doctypes.Group(groupName, privSec=False, orgName=org.name, type="cg")
+        status = doctypes.Status(statusName, statusName, orgName=org.name)
         dt = doctypes.Doctype(org=org, group=group, status=status)
 
         root = Element("html")
@@ -791,14 +1102,17 @@ class TestCGRedesign(unittest.TestCase):
         body = Element("body")
         root.appendChild(head, body)
 
-        md = metadata.MetadataManager()
-        md.hasMetadata = True
-        md.addData("Title", "Test CG Spec")
-        md.addData("Shortname", "test-cg")
-        md.addData("Status", statusName)
-        md.addData("Editor", "Current Editor")
-        md.addData("Abstract", "Test abstract.")
-        md.addData("Date", "2026-12-04")
+        layer = metadata.MetadataLayer()
+        layer.hasMetadata = True
+        layer.addData("Title", "Test CG Spec")
+        layer.addData("Shortname", "test-cg")
+        layer.addData("Status", statusName)
+        layer.addData("Editor", "Current Editor")
+        layer.addData("Abstract", "Test abstract.")
+        layer.addData("Date", "2026-12-04")
+        for k, v in extra:
+            layer.addData(k, v)
+        md = metadata.resolve(layer)
 
         class _Doc:
             def __init__(self) -> None:
@@ -808,6 +1122,7 @@ class TestCGRedesign(unittest.TestCase):
                 self.doctype = dt
                 self.md = md
                 self.macros: t.DefaultDict[str, str] = defaultdict(str)
+                self.nodeMacros: dict[str, list[h.ParserNode]] = {}
                 self.fillContainers: t.FillContainersT = defaultdict(list)
                 self.indentInfo = None
                 self.inputSource = InputSource.StringInputSource("", sourceName="<unit-test>")
@@ -856,8 +1171,7 @@ class TestCGRedesign(unittest.TestCase):
             self.assertEqual(doc.md.metadataOrder, ["Editor", "Former Editor"])  # type: ignore[attr-defined]
 
         # Explicit `Metadata Order: *, !*` must not be clobbered by the default.
-        docExplicit, _, _ = self._makeDoc("CG-LIVING")
-        docExplicit.md.addData("Metadata Order", "*, !*")  # type: ignore[attr-defined]
+        docExplicit, _, _ = self._makeDoc("CG-LIVING", extra=[("Metadata Order", "*, !*")])
         docExplicit.md.computeImplicitMetadata(docExplicit)  # type: ignore[attr-defined]
         self.assertEqual(docExplicit.md.metadataOrder, ["*", "!*"])  # type: ignore[attr-defined]
 
@@ -885,43 +1199,45 @@ class TestCGRedesign(unittest.TestCase):
 
     def test_cg_macros_and_issues_url_validation(self) -> None:
         # 1. Explicit Issue Tracking wins over Repository.
-        doc1, _, _ = self._makeDoc("CG-LIVING")
-        doc1.md.addData("Repository", "w3c/test-cg")  # type: ignore[attr-defined]
-        doc1.md.addData("Issue Tracking", "Tracker https://bugs.example.com/test-cg")  # type: ignore[attr-defined]
+        doc1, _, _ = self._makeDoc(
+            "CG-LIVING",
+            extra=[
+                ("Repository", "w3c/test-cg"),
+                ("Issue Tracking", "Tracker https://bugs.example.com/test-cg"),
+            ],
+        )
         doc1.md.computeImplicitMetadata(doc1)  # type: ignore[attr-defined]
         doc1.md.fillTextMacros(doc1.macros, doc1)  # type: ignore[attr-defined]
-        self.assertEqual(doc1.macros["cg-snapshots-index"], "https://incubation.w3.org/specs/test-cg/snapshots/")  # type: ignore[attr-defined]
-        self.assertEqual(doc1.macros["cg-snapshot-address"], "https://incubation.w3.org/specs/test-cg-20261204/")  # type: ignore[attr-defined]
-        self.assertEqual(doc1.macros["cg-issues-url"], "https://bugs.example.com/test-cg")  # type: ignore[attr-defined]
+        self.assertEqual(doc1.macros["CG-SNAPSHOTS-INDEX"], "https://incubation.w3.org/specs/test-cg/snapshots/")  # type: ignore[attr-defined]
+        self.assertEqual(doc1.macros["CG-SNAPSHOT-ADDRESS"], "https://incubation.w3.org/specs/test-cg-20261204/")  # type: ignore[attr-defined]
+        self.assertEqual(doc1.macros["CG-ISSUES-URL"], "https://bugs.example.com/test-cg")  # type: ignore[attr-defined]
 
         # 2. GitHub Repository auto-populates Issue Tracking URL.
-        doc2, _, _ = self._makeDoc("CG-LIVING")
-        doc2.md.addData("Repository", "w3c/test-cg")  # type: ignore[attr-defined]
+        doc2, _, _ = self._makeDoc("CG-LIVING", extra=[("Repository", "w3c/test-cg")])
         doc2.md.computeImplicitMetadata(doc2)  # type: ignore[attr-defined]
         doc2.md.fillTextMacros(doc2.macros, doc2)  # type: ignore[attr-defined]
-        self.assertEqual(doc2.macros["cg-issues-url"], "https://github.com/w3c/test-cg/issues/")  # type: ignore[attr-defined]
+        self.assertEqual(doc2.macros["CG-ISSUES-URL"], "https://github.com/w3c/test-cg/issues/")  # type: ignore[attr-defined]
 
         # 3. Non-GitHub Repository (or disabled repository-issue-tracking) falls back to repository.url.
         doc3, _, _ = self._makeDoc("CG-SNAPSHOT")
-        doc3.md.repository = repository.Repository(url="https://code.example.com/test-cg")  # type: ignore[attr-defined]
+        doc3.md.repository = repository.UnknownRepository(url="https://code.example.com/test-cg")  # type: ignore[attr-defined]
         doc3.md.computeImplicitMetadata(doc3)  # type: ignore[attr-defined]
         doc3.md.fillTextMacros(doc3.macros, doc3)  # type: ignore[attr-defined]
-        self.assertEqual(doc3.macros["cg-issues-url"], "https://code.example.com/test-cg")  # type: ignore[attr-defined]
+        self.assertEqual(doc3.macros["CG-ISSUES-URL"], "https://code.example.com/test-cg")  # type: ignore[attr-defined]
 
         # 4. Missing both Issue Tracking and Repository leaves macro unset and warns on draft/snapshot.
         doc4, _, _ = self._makeDoc("CG-LIVING")
         doc4.md.computeImplicitMetadata(doc4)  # type: ignore[attr-defined]
         doc4.md.fillTextMacros(doc4.macros, doc4)  # type: ignore[attr-defined]
-        self.assertNotIn("cg-issues-url", doc4.macros)  # type: ignore[attr-defined]
+        self.assertNotIn("CG-ISSUES-URL", doc4.macros)  # type: ignore[attr-defined]
         buf4 = io.StringIO()
         with m.newMessageState(fh=buf4, printMode="plain", dieOn="nothing", printOn="everything"):
             doc4.md.validate(doc4)  # type: ignore[attr-defined]
         self.assertIn("CG-ISSUES-URL", buf4.getvalue())
 
-        # 5. Unmaintained CG-LIVING and `Boilerplate: cg-foot off` do not warn when cg-issues-url is absent.
+        # 5. Unmaintained CG-LIVING and `Boilerplate: cg-foot off` do not warn when CG-ISSUES-URL is absent.
         for extraKey, extraVal in (("CG Maturity", "unmaintained"), ("Boilerplate", "cg-foot off")):
-            docOk, _, _ = self._makeDoc("CG-LIVING")
-            docOk.md.addData(extraKey, extraVal)  # type: ignore[attr-defined]
+            docOk, _, _ = self._makeDoc("CG-LIVING", extra=[(extraKey, extraVal)])
             docOk.md.computeImplicitMetadata(docOk)  # type: ignore[attr-defined]
             docOk.md.fillTextMacros(docOk.macros, docOk)  # type: ignore[attr-defined]
             bufOk = io.StringIO()
@@ -954,8 +1270,8 @@ class TestCGRedesign(unittest.TestCase):
             boilerplate.addCGStatusBlocks(doc)  # type: ignore[arg-type]
         boilerplate.addCustomBoilerplate(doc)  # type: ignore[arg-type]
 
-        statusBox = h.find('[data-fill-with="cg-status-blocks"]', body)
-        joinBox = h.find('[data-fill-with="cg-join"]', body)
+        statusBox = find('[data-fill-with="cg-status-blocks"]', body)
+        joinBox = find('[data-fill-with="cg-join"]', body)
         assert statusBox is not None
         assert joinBox is not None
         self.assertIn("Living spec notice", statusBox.textContent())
@@ -992,21 +1308,21 @@ Editor: Example Editor
         doc, console = _preprocessSpec(bs)
         with doc:
             self.assertEqual(console, "")
-            dl = h.find("#involved-list", doc)
+            dl = find("#involved-list", doc)
             assert dl is not None
-            childTags = [el.tag for el in dl.childElements()]
+            childTags = [el.tag for el in dl.iterChildElements()]
             self.assertEqual(childTags, ["dt", "dd", "dt", "dd", "dd"])
-            self.assertIsNone(h.find("[data-replace-with]", doc))
+            self.assertIsNone(find("[data-replace-with]", doc))
 
             # Empty unfilled `data-replace-with` wrapper is removed entirely.
-            emptyWrap = h.find("#empty-wrap", doc)
+            emptyWrap = find("#empty-wrap", doc)
             assert emptyWrap is not None
-            self.assertEqual(list(emptyWrap.childElements()), [])
+            self.assertEqual(list(emptyWrap.iterChildElements()), [])
 
             # Unfilled wrapper with fallback content unwraps to leave only the fallback children.
-            fallbackWrap = h.find("#fallback-wrap", doc)
+            fallbackWrap = find("#fallback-wrap", doc)
             assert fallbackWrap is not None
-            self.assertEqual([el.tag for el in fallbackWrap.childElements()], ["p"])
+            self.assertEqual([el.tag for el in fallbackWrap.iterChildElements()], ["p"])
             self.assertEqual(fallbackWrap.textContent().strip(), "Default text")
 
     def test_suppressed_boilerplate_and_slim_build_artifact(self) -> None:
@@ -1030,10 +1346,10 @@ Slim Build Artifact: yes
         doc, console = _preprocessSpec(bs)
         with doc:
             self.assertEqual(console, "")
-            host = h.find("#host", doc)
+            host = find("#host", doc)
             assert host is not None
             # Suppressed container and its content are gone; kept container unwrapped even with slim build artifact.
-            self.assertEqual([el.tag for el in host.childElements()], ["p"])
+            self.assertEqual([el.tag for el in host.iterChildElements()], ["p"])
             self.assertEqual(host.textContent().strip(), "Should remain")
 
     def test_nested_replace_with_document_order_and_conflict_warning(self) -> None:
@@ -1062,28 +1378,94 @@ Editor: Example Editor
         with doc:
             # Conflict warns and ignores data-replace-with (keeping the data-fill-with wrapper).
             self.assertIn("both data-fill-with and data-replace-with", console)
-            conflictHost = h.find("#conflict-host", doc)
+            conflictHost = find("#conflict-host", doc)
             assert conflictHost is not None
-            fillEl = h.find('[data-fill-with="both-slot"]', conflictHost)
+            fillEl = find('[data-fill-with="both-slot"]', conflictHost)
             assert fillEl is not None
             self.assertIsNone(fillEl.get("data-replace-with"))
             self.assertEqual(fillEl.textContent().strip(), "Kept wrapper")
 
             # Nested `data-replace-with` containers both unwrap cleanly.
-            nestedHost = h.find("#nested-host", doc)
+            nestedHost = find("#nested-host", doc)
             assert nestedHost is not None
-            self.assertEqual([el.tag for el in nestedHost.childElements()], ["p"])
+            self.assertEqual([el.tag for el in nestedHost.iterChildElements()], ["p"])
             self.assertEqual(nestedHost.textContent().strip(), "Inner content")
 
             # Document order is preserved across `data-replace-with` and `data-fill-with`:
             # `ordered-slot` fills the earlier `data-replace-with` container, which then unwraps.
-            orderHost = h.find("#order-host", doc)
+            orderHost = find("#order-host", doc)
             assert orderHost is not None
-            orderChildren = list(orderHost.childElements())
+            orderChildren = list(orderHost.iterChildElements())
             self.assertEqual([el.tag for el in orderChildren], ["p", "div"])
             self.assertEqual(orderChildren[0].textContent().strip(), "First wins")
             self.assertEqual(orderChildren[1].get("data-fill-with"), "ordered-slot")
             self.assertEqual(orderChildren[1].textContent().strip(), "")
+
+    def test_explicit_index_invalid_types_property_index_misc_descriptors_and_toc_jump(self) -> None:
+        # 1. Unknown <index type=...> entries report errors cleanly without mutating the set during iteration.
+        bsIdx = """<pre class='metadata'>
+Title: Explicit Index Invalid Types
+Shortname: idx-invalid
+Level: 1
+Status: DREAM
+Abstract: Test
+Editor: Example Editor
+</pre>
+<p><dfn>local term</dfn></p>
+<index type="zeta-bogus, dfn, alpha-bogus"></index>
+"""
+        docIdx, consoleIdx = _preprocessSpec(bsIdx)
+        with docIdx:
+            self.assertIn("Unknown type value 'alpha-bogus'", consoleIdx)
+            self.assertIn("Unknown type value 'zeta-bogus'", consoleIdx)
+            self.assertLess(consoleIdx.index("alpha-bogus"), consoleIdx.index("zeta-bogus"))
+
+        # 2. A descdef without a For: value groups under plain "Miscellaneous Descriptors" without a broken at-rule link.
+        bsDesc = """<pre class='metadata'>
+Title: Misc Descriptors
+Shortname: misc-desc
+Level: 1
+Status: DREAM
+Abstract: Test
+Editor: Example Editor
+</pre>
+<table class="def descdef">
+  <tbody>
+    <tr><th>Name:</th><td><dfn descriptor>orphan-desc</dfn></td></tr>
+    <tr><th>Value:</th><td>auto</td></tr>
+    <tr><th>Initial:</th><td>auto</td></tr>
+  </tbody>
+</table>
+"""
+        docDesc, consoleDesc = _preprocessSpec(bsDesc)
+        with docDesc:
+            self.assertNotIn("No 'at-rule' refs found for 'Miscellaneous'", consoleDesc)
+            self.assertNotIn("Miscellaneous", consoleDesc)
+            h3 = find("#miscellaneous-descriptor-table", docDesc)
+            assert h3 is not None
+            self.assertEqual(h3.textContent().strip(), "Miscellaneous Descriptors")
+            self.assertEqual(findAll("a", h3), [])
+            tblDiv = h3.nextSiblingElement()
+            assert tblDiv is not None
+            descTh = find("tbody th", tblDiv)
+            assert descTh is not None
+            self.assertEqual(descTh.textContent().strip(), "orphan-desc")
+
+        # 3. Jumping heading levels reports a clean heading-jump error in TOC generation.
+        bsToc = """<pre class='metadata'>
+Title: Skipped Heading Level
+Shortname: skipped-heading
+Level: 1
+Status: DREAM
+Abstract: Test
+Editor: Example Editor
+</pre>
+<h2 id=intro>Intro</h2>
+<h4 id=skipped>Skipped h3</h4>
+"""
+        docToc, consoleToc = _preprocessSpec(bsToc)
+        with docToc:
+            self.assertIn("Heading level jumps more than one level, from h2 to h4", consoleToc)
 
 
 if __name__ == "__main__":

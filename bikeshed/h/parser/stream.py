@@ -5,8 +5,9 @@ import dataclasses
 from dataclasses import dataclass, field
 
 from ... import t
-from .nodes import Comment, Doctype, EmphDelim, RawText, SafeText, ShorthandSigils, TagStack
+from .nodes import Comment, Doctype, EmphDelim, PreparsedNodes, RawText, SafeText
 from .result import Err, Ok, isOk
+from .tagstack import ShorthandSigils, TagStack
 
 # Pre-extracted metadata block spans mapping opening-tag start offset -> closing-tag end offset.
 type MetadataSpansT = dict[int, int]
@@ -88,8 +89,10 @@ class ParseConfig:
     indent: int = 4
     # Inferred document indentation character (`" "` or `"\t"`), if known.
     indentChar: str | None = None
-    # Map of lowercased [MACRO] names to their replacement text.
+    # Map of uppercased [MACRO] names to their replacement text.
     macros: dict[str, str] = field(default_factory=dict)
+    # Pre-parsed ParserNode streams for HTML-bearing metadata macros (injected directly without reparsing).
+    nodeMacros: dict[str, list[ParserNode]] = field(default_factory=dict)
     # Optional source description appended to Stream.loc() (e.g. for macros or includes).
     context: str | None = None
     # Extra element tag names treated as block-level HTML (not inline) by Markdown.
@@ -104,6 +107,8 @@ class ParseConfig:
     # Parse strictly as plain HTML: disables shorthands, macros, attr shortcuts,
     # curly apostrophes, em-dashes, and synthetic bs-line-number attrs.
     rawHtml: bool = False
+    # Treat this stream's contents as inside an opaque element (inherited by `[MACRO]` substreams).
+    inOpaque: bool = False
     # Parse CSS production grammar symbols (active inside <pre class=prod> and propdef/descdef Value cells).
     inProd: bool = False
     # Maximum number of non-metadata characters to scan from the start of a document when extracting metadata blocks.
@@ -131,6 +136,7 @@ class ParseConfig:
             indent=doc.md.indent,
             indentChar=doc.indentInfo.char if doc.indentInfo else None,
             macros=doc.macros,
+            nodeMacros=doc.nodeMacros,
             context=context,
             blockElements=set(doc.md.blockElements) | set(doc.md.opaqueElements),
             opaqueElements=set(doc.md.opaqueElements),
@@ -230,12 +236,16 @@ class Stream:
         depth: int | None = None,
     ) -> Stream:
         """Create a child stream inheriting this stream's config (with an updated `context` and incremented depth)."""
+        inOpaque = self.config.inOpaque
         inProd = self.config.inProd
-        # A shared `openEls` already tracks `_prodCount` dynamically; only a fresh `TagStack`
-        # (e.g. inline `[MACRO]` expansion inside `<pre class=prod>`) needs `config.inProd` copied.
-        if openEls is None and self.openEls.inProdElement() and not self.openEls.inTagContext("a"):
-            inProd = True
-        newConfig = dataclasses.replace(self.config, context=context, inProd=inProd)
+        # A shared `openEls` already tracks `_opaqueCount`/`_prodCount` dynamically; only a fresh `TagStack`
+        # (e.g. inline `[MACRO]` expansion inside `<pre>` or `<pre class=prod>`) needs these copied.
+        if openEls is None:
+            if self.openEls.inOpaqueElement():
+                inOpaque = True
+            if self.openEls.inProdElement() and not self.openEls.inTagContext("a"):
+                inProd = True
+        newConfig = dataclasses.replace(self.config, context=context, inOpaque=inOpaque, inProd=inProd)
         return Stream(
             chars,
             config=newConfig,
@@ -276,7 +286,7 @@ class Stream:
     def lineIndex(self, index: int) -> int:
         """Return the zero-based line number containing `index` (newlines belong to the line they end)."""
         # Sequential fast-path (same line, +1 line, +2 lines) handles monotonic parsing in O(1),
-        # falling back to bisect_left (O(log N)). Keep in sync with `treebuilder.consumeNodes()`.
+        # falling back to bisect_left (O(log N)).
         # bisect_left places a "\n" index on the line it terminates, while the char after "\n" starts the next line.
         if self._locLineStart <= index <= self._locLineEnd:
             return self._locLineIdx
@@ -428,6 +438,9 @@ class Stream:
 
     def observeNodes(self, nodes: list[ParserNode]) -> None:
         """Record each parsed node in `nodes` on the open-elements stack."""
+        if isinstance(nodes, PreparsedNodes):
+            self.openEls.applyPreparsedFragment(nodes)
+            return
         update = self.openEls.update
         for node in nodes:
             nt = type(node)
@@ -444,8 +457,8 @@ class Stream:
         return list(self.openEls.updateShorthandClose(self, i, startTag, sigils))
 
     def inOpaqueElement(self) -> bool:
-        """Return True if the parser is currently inside an opaque element (e.g. `pre`, `script`, `bs-opaque`)."""
-        return self.openEls.inOpaqueElement()
+        """Return True if the parser is currently inside an opaque element (`config.inOpaque`, `pre`, `script`, `bs-opaque`, etc.)."""
+        return self.config.inOpaque or self.openEls.inOpaqueElement()
 
     def inProdElement(self) -> bool:
         """Return True if CSS production grammar parsing is active (`config.inProd` or inside `<pre class=prod>`)."""

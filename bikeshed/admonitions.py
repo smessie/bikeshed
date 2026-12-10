@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 
 from . import config, h, printjson, repository, t
@@ -33,7 +34,7 @@ def processIssuesAndExamples(doc: t.SpecT) -> None:
         remoteIssueURL = None
         if githubMatch:
             org, repo, num = githubMatch.groups()
-            text = f"[{org}/{repo} Issue #{num}]"
+            text = _t("[{org}/{repo} Issue #{num}]").format(org=org, repo=repo, num=num)
             remoteIssueURL = f"https://github.com/{org}/{repo}/issues/{num}"
             if doc.md.inlineGithubIssues:
                 el.set("bs-inline-github", f"{org} {repo} {num}")
@@ -41,13 +42,13 @@ def processIssuesAndExamples(doc: t.SpecT) -> None:
             if isinstance(doc.md.repository, repository.GithubRepository):
                 remoteIssueURL = doc.md.repository.formatIssueUrl(numberMatch.group(1))
                 num = numberMatch.group(1)
-                text = f"[Issue #{num}]"
+                text = _t("[Issue #{num}]").format(num=num)
                 if doc.md.inlineGithubIssues:
                     org = doc.md.repository.user
                     repo = doc.md.repository.repo
                     el.set("bs-inline-github", f"{org} {repo} {num}")
             elif doc.md.issueTrackerTemplate:
-                text = f"[Issue {remoteIssueID}]"
+                text = _t("[Issue {id}]").format(id=remoteIssueID)
                 remoteIssueURL = doc.md.issueTrackerTemplate.format(remoteIssueID)
             else:
                 m.die(
@@ -56,7 +57,7 @@ def processIssuesAndExamples(doc: t.SpecT) -> None:
                 )
                 continue
         elif doc.md.issueTrackerTemplate:
-            text = f"[Issue {remoteIssueID}]"
+            text = _t("[Issue {id}]").format(id=remoteIssueID)
             remoteIssueURL = doc.md.issueTrackerTemplate.format(remoteIssueID)
         else:
             m.die(f"Can't parse '{remoteIssueID}' as an issue ID.", el=el)
@@ -93,7 +94,13 @@ def inlineRemoteIssues(doc: t.SpecT) -> None:
 
     logging.captureWarnings(True)
 
-    responses = json.loads(doc.dataFile.fetch("github-issues.json", str=True))
+    cacheFile = config.cachePath("github-issues.json")
+    try:
+        with open(cacheFile, encoding="utf-8") as fh:
+            rawResponses = fh.read()
+    except OSError:
+        rawResponses = doc.dataFile.fetch("github-issues.json", str=True, okayToFail=True)
+    responses = json.loads(rawResponses) if rawResponses else {}
     for i, issue in enumerate(inlineIssues):
         issueUserRepo = f"{issue.user}/{issue.repo}"
         key = f"{issueUserRepo}/{issue.num}"
@@ -117,21 +124,21 @@ def inlineRemoteIssues(doc: t.SpecT) -> None:
             if key in responses:
                 data = responses[key]
             else:
-                m.warn(f"Connection error fetching issue #{issue.num}")
+                m.warn(f"Connection error fetching issue #{issue.num}", el=issue.el)
                 continue
         except requests.exceptions.ReadTimeout:
             # Took too long
             if key in responses:
                 data = responses[key]
             else:
-                m.warn(f"Timeout while fetching issue #{issue.num}")
+                m.warn(f"Timeout while fetching issue #{issue.num}", el=issue.el)
                 continue
-        except Exception as e:
+        except requests.RequestException as e:
             # Something else
             if key in responses:
                 data = responses[key]
             else:
-                m.warn(f"Error while fetching issue #{issue.num}:\n{e}")
+                m.warn(f"Error while fetching issue #{issue.num}:\n{e}", el=issue.el)
                 continue
 
         if res is None:
@@ -151,6 +158,7 @@ def inlineRemoteIssues(doc: t.SpecT) -> None:
             else:
                 m.die(
                     "401 error when fetching GitHub Issues:\n" + printjson.printjson(error),
+                    el=issue.el,
                 )
             continue
         elif res.status_code == 403:
@@ -162,6 +170,7 @@ def inlineRemoteIssues(doc: t.SpecT) -> None:
             else:
                 m.die(
                     "403 error when fetching GitHub Issues:\n" + printjson.printjson(error),
+                    el=issue.el,
                 )
             continue
         elif res.status_code >= 400:
@@ -169,7 +178,7 @@ def inlineRemoteIssues(doc: t.SpecT) -> None:
                 error = printjson.printjson(res.json())
             except ValueError:
                 error = "First 100 characters of error:\n" + res.text[0:100]
-            m.die(f"{res.status_code} error when fetching GitHub Issues:\n" + error)
+            m.die(f"{res.status_code} error when fetching GitHub Issues:\n" + error, el=issue.el)
             continue
         responses[key] = data
         # Put the issue data into the DOM
@@ -200,9 +209,10 @@ def inlineRemoteIssues(doc: t.SpecT) -> None:
             el.tag = "div"
     # Save the cache for later
     try:
-        with open(config.scriptPath("spec-data", "github-issues.json"), "w", encoding="utf-8") as f:
+        os.makedirs(os.path.dirname(cacheFile), exist_ok=True)
+        with open(cacheFile, "w", encoding="utf-8") as f:
             f.write(json.dumps(responses, ensure_ascii=False, indent=2, sort_keys=True))
-    except Exception as e:
+    except OSError as e:
         m.warn(f"Couldn't save GitHub Issues cache to disk.\n{e}")
     return
 

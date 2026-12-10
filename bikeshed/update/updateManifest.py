@@ -16,8 +16,8 @@ import tenacity
 from .. import messages as m
 from .. import t
 from ..bsresult import Err, Ok, Result, isErr, isOk
-from ..refs import source as refSource
-from .manifest import Manifest
+from ..refs import index as refIndex
+from .manifest import CURRENT_VERSION, ChannelIncompatibleError, Manifest, UnsupportedManifestVersionError
 from .mode import UpdateMode
 
 # Manifest creation relies on these data structures.
@@ -43,7 +43,7 @@ KNOWN_FOLDERS = [
     "mdn",
 ]
 
-ghPrefix = "https://raw.githubusercontent.com/speced/bikeshed-data/main/data/"
+ghPrefix = f"https://raw.githubusercontent.com/speced/bikeshed-data/main/data-v{CURRENT_VERSION}/"
 
 
 # To avoid 'Event loop is closed' RuntimeError due to compatibility issue with aiohttp
@@ -78,7 +78,7 @@ def updateByManifest(path: str, dryRun: bool = False, updateMode: UpdateMode = U
     try:
         with open(os.path.join(path, "manifest.txt"), encoding="utf-8") as fh:
             oldManifest = Manifest.fromString(fh.read())
-    except Exception as e:
+    except (OSError, ValueError) as e:
         oldManifest = None
         m.warn(f"Couldn't find manifest from previous update run:\n  {e}")
 
@@ -89,24 +89,43 @@ def updateByManifest(path: str, dryRun: bool = False, updateMode: UpdateMode = U
     localManifest = Manifest.fromPath(path, allowedFiles=KNOWN_FILES, allowedFolders=[*KNOWN_FOLDERS, "anchors"])
     if oldManifest:
         localManifest.dt = oldManifest.dt
+        localManifest.version = oldManifest.version
     else:
         # Ensure it thinks it's old
         localManifest.dt = dtZero()
+        localManifest.version = 0
 
     m.say("Fetching remote manifest data...")
     try:
-        remoteManifestText = requests.get(ghPrefix + "manifest.txt", timeout=5).text
-    except Exception as e:
+        response = requests.get(ghPrefix + "manifest.txt", timeout=5)
+        if response.status_code in (404, 410):
+            msg = (
+                f"Data channel v{CURRENT_VERSION} is unavailable (HTTP {response.status_code}). Please update Bikeshed."
+            )
+            m.die(msg)
+            raise ChannelIncompatibleError(msg)
+        response.raise_for_status()
+        remoteManifestText = response.text
+    except requests.RequestException as e:
         m.warn(
             f"Couldn't download remote manifest file, so can't update. Please report this!\n{e}",
         )
         m.warn("If absolutely necessary, you can update manually with `bikeshed update --skip-manifest`.")
         return None
-    remoteManifest = Manifest.fromString(remoteManifestText)
+    try:
+        remoteManifest = Manifest.fromString(remoteManifestText, maxVersion=CURRENT_VERSION)
+    except UnsupportedManifestVersionError as e:
+        m.die(str(e))
+        raise ChannelIncompatibleError(str(e)) from e
 
     if remoteManifest is None:
         m.die("Something's gone wrong with the remote data; I can't read its timestamp. Please report this!")
         return None
+    if remoteManifest.sunset is not None:
+        detail = f": {remoteManifest.sunset}" if remoteManifest.sunset else "."
+        msg = f"Data channel v{CURRENT_VERSION} has been retired{detail}"
+        m.die(msg)
+        raise ChannelIncompatibleError(msg)
 
     if oldManifest and oldManifest.hasError():
         # A previous update run didn't complete successfully,
@@ -118,7 +137,7 @@ def updateByManifest(path: str, dryRun: bool = False, updateMode: UpdateMode = U
             m.warn(
                 f"Remote data ({printDt(remoteManifest.dt)}) is more than two days older than local time ({printDt(dtNow())}); either your local time is wrong (no worries, this warning will just repeat each time) or the update process has fallen over (please report this!).",
             )
-        if not (updateMode & UpdateMode.FORCE):
+        if not (updateMode & UpdateMode.FORCE) and localManifest.version == remoteManifest.version:
             # If the update isn't forced, allow it to be skipped
             # if the data is already sufficiently fresh.
             if localManifest.dt == remoteManifest.dt and localManifest.dt != dtZero():
@@ -168,7 +187,7 @@ def updateByManifest(path: str, dryRun: bool = False, updateMode: UpdateMode = U
         try:
             with open(os.path.join(path, "manifest.txt"), "w", encoding="utf-8") as fh:
                 fh.write(str(newManifest))
-        except Exception as e:
+        except OSError as e:
             m.warn(f"Couldn't save new manifest file.\n{e}")
             return None
     if newManifest is None:
@@ -194,11 +213,11 @@ def ensureLocalIndices(path: str, updatedRelPaths: t.Collection[str] = ()) -> No
     updated = set(updatedRelPaths)
 
     anchorsData = os.path.join(path, "anchors.data")
-    anchorsIdx = os.path.join(path, "anchors.idx")
+    anchorsIdx = f"{anchorsData}.idx"
     if os.path.isfile(anchorsData):
         if "anchors.data" in updated or not _isIndexCurrent(anchorsData, anchorsIdx, isAnchor=True):
             m.say("Indexing anchors.data...")
-            refSource.buildAnchorIndex(anchorsData, anchorsIdx)
+            refIndex.buildAnchorIndex(anchorsData, anchorsIdx)
         anchorsDir = os.path.join(path, "anchors")
         if os.path.isdir(anchorsDir):
             # Remove the now-empty legacy per-prefix `anchors/` directory (ignore if non-empty).
@@ -207,14 +226,13 @@ def ensureLocalIndices(path: str, updatedRelPaths: t.Collection[str] = ()) -> No
     elif os.path.isfile(anchorsIdx):
         os.remove(anchorsIdx)
 
-    for name in ("fors", "methods"):
-        jsonRel = f"{name}.json"
+    for jsonRel in ("fors.json", "methods.json"):
         jsonPath = os.path.join(path, jsonRel)
-        idxPath = os.path.join(path, f"{name}.idx")
+        idxPath = f"{jsonPath}.idx"
         if os.path.isfile(jsonPath):
             if jsonRel in updated or not _isIndexCurrent(jsonPath, idxPath, isAnchor=False):
                 m.say(f"Indexing {jsonRel}...")
-                refSource.buildJsonObjectIndex(jsonPath, idxPath)
+                refIndex.buildJsonObjectIndex(jsonPath, idxPath)
         elif os.path.isfile(idxPath):
             os.remove(idxPath)
 
@@ -232,12 +250,8 @@ def _isIndexCurrent(dataPath: str, idxPath: str, *, isAnchor: bool) -> bool:
     if not os.path.isfile(idxPath):
         return False
     try:
-        if os.path.getmtime(idxPath) < os.path.getmtime(dataPath):
-            return False
-        store: refSource.IndexedAnchorStore | refSource.IndexedJsonStore = (
-            refSource.IndexedAnchorStore(dataPath, idxPath)
-            if isAnchor
-            else refSource.IndexedJsonStore(dataPath, idxPath)
+        store: refIndex.IndexedAnchorStore | refIndex.IndexedJsonStore = (
+            refIndex.IndexedAnchorStore(dataPath, idxPath) if isAnchor else refIndex.IndexedJsonStore(dataPath, idxPath)
         )
         store.close()
     except (ValueError, OSError):
@@ -293,7 +307,7 @@ async def errorFromAsyncErr(res: Result[str, t.Awaitable[str]]) -> str | Excepti
         return t.cast(str, res.ok())
     try:
         x = await t.cast("t.Awaitable[str]", res.err())
-    except Exception as e:
+    except (aiohttp.ClientError, OSError, ValueError) as e:
         return e
     return x
 
@@ -322,8 +336,7 @@ async def downloadFile(path: str, session: t.Any) -> Result[str, t.Awaitable[str
 )
 async def saveFile(path: str, data: str) -> Result[str, t.Awaitable[str]]:
     dirPath = os.path.dirname(path)
-    if not os.path.exists(dirPath):
-        os.makedirs(dirPath)
+    os.makedirs(dirPath, exist_ok=True)
     async with aiofiles.open(path, "w", encoding="utf-8", newline="\n") as fh:
         await fh.write(data)
         return Ok(path)

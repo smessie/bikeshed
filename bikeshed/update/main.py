@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import os
+import stat
 
-from .. import config
+from .. import config, retrieve, t
 from .. import messages as m
 from . import manifest
 from .mode import UpdateMode
@@ -26,13 +26,21 @@ def update(
     updateMode: UpdateMode = UpdateMode.BOTH,
 ) -> manifest.Manifest | None:
     if path is None:
-        path = config.scriptPath("spec-data")
-    assert path is not None
+        path = config.dataPath()
+    if not dryRun:
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError as e:
+            m.die(f"Couldn't create data directory '{path}':\n{e}")
+            return None
 
     from . import updateManifest
 
     if updateMode & UpdateMode.MANIFEST:
-        newManifest = updateManifest.updateByManifest(path=path, dryRun=dryRun, updateMode=updateMode)
+        try:
+            newManifest = updateManifest.updateByManifest(path=path, dryRun=dryRun, updateMode=updateMode)
+        except manifest.ChannelIncompatibleError:
+            return None
         if newManifest:
             return newManifest
         if updateMode & UpdateMode.MANUAL:
@@ -68,7 +76,7 @@ def update(
                 "languages": updateLanguages.update(path=path, dryRun=dryRun) if languages else None,
                 "wpt": updateWpt.update(path=path, dryRun=dryRun) if wpt else None,
             }
-        except Exception as e:
+        except (OSError, ValueError, RuntimeError) as e:
             msg = f"Encountered an error during manual update:\n{e}"
             m.die(msg)
             return None
@@ -85,12 +93,12 @@ def fixupDataFiles(updateMode: UpdateMode = UpdateMode.NONE) -> None:
     using the legacy files with the new code is quite bad!
     """
     try:
-        liveManifest = manifest.Manifest.headerFromFile(livePath("manifest.txt"))
-    except:  # pylint: disable=bare-except
+        liveManifest = manifest.ManifestHeader.fromFile(livePath("manifest.txt"))
+    except (OSError, ValueError):
         liveManifest = None
     try:
-        readonlyManifest = manifest.Manifest.headerFromFile(readonlyPath("manifest.txt"))
-    except:  # pylint: disable=bare-except
+        readonlyManifest = manifest.ManifestHeader.fromFile(readonlyPath("manifest.txt"))
+    except (OSError, ValueError):
         readonlyManifest = None
 
     if liveManifest and readonlyManifest and readonlyManifest.version > liveManifest.version:
@@ -98,13 +106,14 @@ def fixupDataFiles(updateMode: UpdateMode = UpdateMode.NONE) -> None:
         # than whatever version you're on,
         # I need to switch you over to the new version.
         try:
+            os.makedirs(livePath(), exist_ok=True)
             for filename in os.listdir(readonlyPath()):
                 copyanything(readonlyPath(filename), livePath(filename))
             if os.path.isfile(livePath("anchors.data")) and os.path.isdir(livePath("anchors")):
                 import shutil  # noqa: PLC0415
 
                 shutil.rmtree(livePath("anchors"), ignore_errors=True)
-        except Exception as err:
+        except OSError as err:
             m.warn(
                 f"Bikeshed's datafile format has changed, but I couldn't copy the new files over from cache. Bikeshed might be unstable; try running `bikeshed update`.\n  {err}",
             )
@@ -122,7 +131,7 @@ def fixupDataFiles(updateMode: UpdateMode = UpdateMode.NONE) -> None:
         um = updateMode
 
     if um:
-        if not probablyHaveInternet():
+        if not retrieve.probablyHaveInternet():
             m.warn(
                 "Can't immediately see the internet, so stopping automatic update. Run `bikeshed update` to update manually, if you think you do have internet.",
             )
@@ -150,7 +159,7 @@ def updateReadonlyDataFiles() -> None:
             import shutil  # noqa: PLC0415
 
             shutil.rmtree(readonlyPath("anchors"), ignore_errors=True)
-    except Exception as err:
+    except OSError as err:
         m.warn(f"Error copying over the datafiles:\n{err}")
         return
 
@@ -166,7 +175,18 @@ def cleanupFiles(root: str, touchedPaths: dict[str, set[str] | None], dryRun: bo
     deletableFolders = []
     if touchedPaths["anchors"] is not None:
         deletableFiles.extend(
-            ["specs.json", "methods.json", "methods.idx", "fors.json", "fors.idx", "anchors.data", "anchors.idx"],
+            [
+                "specs.json",
+                "methods.json",
+                "methods.json.idx",
+                "methods.idx",
+                "fors.json",
+                "fors.json.idx",
+                "fors.idx",
+                "anchors.data",
+                "anchors.data.idx",
+                "anchors.idx",
+            ],
         )
         deletableFolders.extend(["headings", "anchors"])
         paths.update(touchedPaths["anchors"])
@@ -207,35 +227,54 @@ def cleanupFiles(root: str, touchedPaths: dict[str, set[str] | None], dryRun: bo
         m.say("Success! Nothing to delete.")
 
 
+def _makeOwnerWritable(path: str, *, isDir: bool) -> None:
+    extra = stat.S_IRWXU if isDir else (stat.S_IRUSR | stat.S_IWUSR)
+    with contextlib.suppress(OSError):
+        os.chmod(path, os.stat(path).st_mode | extra)
+
+
+def _handleRemoveReadonly(
+    func: t.Callable[[str], object],
+    path: str,
+    exc: BaseException,
+) -> None:
+    if not isinstance(exc, PermissionError):
+        raise exc
+    parent = os.path.dirname(path)
+    if parent:
+        _makeOwnerWritable(parent, isDir=True)
+    _makeOwnerWritable(path, isDir=os.path.isdir(path))
+    func(path)
+
+
 def copyanything(src: str, dst: str) -> None:
     import shutil  # noqa: PLC0415
 
-    try:
-        shutil.rmtree(dst, ignore_errors=True)
-        shutil.copytree(src, dst)
-    except OSError as exc:
-        if exc.errno in (errno.ENOTDIR, errno.EINVAL):
-            shutil.copy(src, dst)
-        else:
-            raise
+    if os.path.isdir(dst) and not os.path.islink(dst):
+        shutil.rmtree(dst, onexc=_handleRemoveReadonly)
+    elif os.path.lexists(dst):
+        try:
+            os.remove(dst)
+        except PermissionError as exc:
+            _handleRemoveReadonly(os.remove, dst, exc)
+
+    if os.path.isdir(src):
+        shutil.copytree(src, dst, copy_function=shutil.copyfile)
+        for root, _, files in os.walk(dst):
+            _makeOwnerWritable(root, isDir=True)
+            for name in files:
+                _makeOwnerWritable(os.path.join(root, name), isDir=False)
+    else:
+        parent = os.path.dirname(dst)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        shutil.copyfile(src, dst)
+        _makeOwnerWritable(dst, isDir=False)
 
 
 def livePath(*segs: str) -> str:
-    return config.scriptPath("spec-data", *segs)
+    return config.dataPath(*segs)
 
 
 def readonlyPath(*segs: str) -> str:
-    return config.scriptPath("spec-data", "readonly", *segs)
-
-
-def probablyHaveInternet() -> bool:
-    import http.client  # noqa: PLC0415
-
-    conn = http.client.HTTPSConnection("8.8.8.8", timeout=1)
-    try:
-        conn.request("HEAD", "/")
-        return True
-    except Exception:
-        return False
-    finally:
-        conn.close()
+    return config.readonlyDataPath(*segs)

@@ -3,32 +3,61 @@ from __future__ import annotations
 import itertools
 
 from .. import t
-from .tokenizer import TokenStream
+from .tokenizer import NO_TOK, TokenStream
+
+if t.TYPE_CHECKING:
+    from typing import Literal
+
+    type IdlTypeKind = Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    type ExtAttrKind = Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    type IdlConstructType = Literal[
+        "argument",
+        "async-iterable",
+        "attribute",
+        "callback",
+        "const",
+        "constructor",
+        "dict-member",
+        "dictionary",
+        "enum",
+        "extended-attribute",
+        "implements",
+        "includes",
+        "interface",
+        "iterable",
+        "maplike",
+        "method",
+        "namespace",
+        "setlike",
+        "stringifier",
+        "typedef",
+        "unknown",
+    ]
 
 # IdlType kind constants
-TYPE_PRIMITIVE = 0
-TYPE_STRING = 1
-TYPE_BUFFER = 2
-TYPE_OBJECT = 3
-TYPE_ANY = 4
-TYPE_NAMED = 5
-TYPE_SEQUENCE = 6
-TYPE_PROMISE = 7
-TYPE_RECORD = 8
-TYPE_UNION = 9
+TYPE_PRIMITIVE: Literal[0] = 0
+TYPE_STRING: Literal[1] = 1
+TYPE_BUFFER: Literal[2] = 2
+TYPE_OBJECT: Literal[3] = 3
+TYPE_ANY: Literal[4] = 4
+TYPE_NAMED: Literal[5] = 5
+TYPE_SEQUENCE: Literal[6] = 6
+TYPE_PROMISE: Literal[7] = 7
+TYPE_RECORD: Literal[8] = 8
+TYPE_UNION: Literal[9] = 9
 
 # ExtendedAttribute kind constants
-EXT_NO_ARGS = 0
-EXT_ARG_LIST = 1
-EXT_IDENT = 2
-EXT_IDENT_LIST = 3
-EXT_NAMED_ARG_LIST = 4
-EXT_TYPE_PAIR = 5
-EXT_STRING = 6
-EXT_INT = 7
-EXT_DECIMAL = 8
-EXT_INT_LIST = 9
-EXT_UNKNOWN = 10
+EXT_NO_ARGS: Literal[0] = 0
+EXT_ARG_LIST: Literal[1] = 1
+EXT_IDENT: Literal[2] = 2
+EXT_IDENT_LIST: Literal[3] = 3
+EXT_NAMED_ARG_LIST: Literal[4] = 4
+EXT_TYPE_PAIR: Literal[5] = 5
+EXT_STRING: Literal[6] = 6
+EXT_INT: Literal[7] = 7
+EXT_DECIMAL: Literal[8] = 8
+EXT_INT_LIST: Literal[9] = 9
+EXT_UNKNOWN: Literal[10] = 10
 
 
 class IdlType:
@@ -51,7 +80,7 @@ class IdlType:
     def __init__(
         self,
         stream: TokenStream,
-        kind: int,
+        kind: IdlTypeKind,
         startTok: int,
         *,
         innerStartTok: int,
@@ -59,7 +88,7 @@ class IdlType:
         endTok: int,
         extAttrs: ExtendedAttributeList | None = None,
         name: str | None = None,
-        keyTok: int = -1,
+        keyTok: int = NO_TOK,
         innerType: IdlType | None = None,
         unionMembers: list[IdlType] | None = None,
     ) -> None:
@@ -100,11 +129,14 @@ class IdlType:
 
     @property
     def typeNames(self) -> list[str]:
-        """Return top-level named type identifiers referenced directly by this type (used for dictionary checks)."""
+        """Return top-level and flattened-union named type identifiers referenced directly by this type."""
         if self.kind == TYPE_NAMED:
             return [self.name] if self.name is not None else []
         if self.kind == TYPE_UNION and self.unionMembers is not None:
-            return [m.name for m in self.unionMembers if m.kind == TYPE_NAMED and m.name is not None]
+            names: list[str] = []
+            for member in self.unionMembers:
+                names.extend(member.typeNames)
+            return names
         return []
 
     def __str__(self) -> str:
@@ -114,22 +146,17 @@ class IdlType:
 class DefaultValue:
     """Default value production (`= ConstValue | = String | = [] | = {}`)."""
 
-    __slots__ = ("endTok", "isKeyword", "startTok", "stream", "valueTok")
+    __slots__ = ("endTok", "startTok", "stream")
 
     def __init__(
         self,
         stream: TokenStream,
         startTok: int,
         endTok: int,
-        *,
-        valueTok: int = -1,
-        isKeyword: bool = False,
     ) -> None:
         self.stream = stream
         self.startTok = startTok
         self.endTok = endTok
-        self.valueTok = valueTok
-        self.isKeyword = isKeyword
 
     @property
     def valueText(self) -> str:
@@ -182,7 +209,7 @@ class ArgumentList:
         startTok: int,
         endTok: int,
         arguments: list[Argument],
-        closeParenTok: int = -1,
+        closeParenTok: int = NO_TOK,
     ) -> None:
         self.stream = stream
         self.startTok = startTok
@@ -192,14 +219,14 @@ class ArgumentList:
 
     @property
     def argumentNames(self) -> list[str]:
-        """Return all valid normalized argument-name lists (full list plus trailing-optional omissions)."""
+        """Return all valid normalized argument-name lists (full list plus trailing-optional/variadic omissions)."""
         if not self.arguments:
             return [""]
         args = list(self.arguments)
         names: list[str] = []
         full = ", ".join(f"...{arg.name}" if arg.variadic else arg.name for arg in args if arg.name)
         names.append(full)
-        while args and args[-1].optional:
+        while args and (args[-1].optional or args[-1].variadic):
             args.pop()
             names.append(", ".join(arg.name for arg in args if arg.name))
         return names
@@ -208,7 +235,12 @@ class ArgumentList:
         """Check whether `argumentNames` matches this argument list (allowing omitted optional/variadic args)."""
         for name, arg in itertools.zip_longest(argumentNames, self.arguments, fillvalue=None):
             if name:
-                if arg is None or arg.name != name:
+                if arg is None:
+                    return False
+                if arg.variadic and name.startswith("..."):
+                    if arg.name != name[3:]:
+                        return False
+                elif arg.name != name:
                     return False
             elif arg is not None and arg.required:
                 return False
@@ -271,7 +303,7 @@ class Construct:
 
     __slots__ = ("endTok", "extendedAttributes", "nameTok", "parent", "startTok", "stream")
 
-    idlType: str = "unknown"
+    _IDL_TYPE: t.ClassVar[IdlConstructType] = "unknown"
 
     def __init__(
         self,
@@ -279,7 +311,7 @@ class Construct:
         startTok: int,
         endTok: int,
         *,
-        nameTok: int = -1,
+        nameTok: int = NO_TOK,
         parent: Construct | None = None,
         extendedAttributes: ExtendedAttributeList | None = None,
     ) -> None:
@@ -289,6 +321,10 @@ class Construct:
         self.nameTok = nameTok
         self.parent = parent
         self.extendedAttributes = extendedAttributes
+
+    @property
+    def idlType(self) -> IdlConstructType:
+        return self._IDL_TYPE
 
     @property
     def name(self) -> str | None:
@@ -377,10 +413,41 @@ class Construct:
     @property
     def nameLineNum(self) -> str | None:
         """Return formatted source line number at this construct's identifier token (falling back to startTok)."""
-        return self.stream.formatLineAt(self.nameTok if self.nameTok >= 0 else self.startTok)
+        return self.stream.formatLineAt(self.nameTok if self.nameTok != NO_TOK else self.startTok)
 
     def __str__(self) -> str:
         return self.stream.slice(self.startTok, self.endTok)
+
+
+class _NamedConstruct(Construct):
+    """Base class for WebIDL constructs that always carry an identifier name."""
+
+    __slots__ = ("_name",)
+
+    def __init__(
+        self,
+        stream: TokenStream,
+        startTok: int,
+        endTok: int,
+        *,
+        name: str,
+        nameTok: int = NO_TOK,
+        parent: Construct | None = None,
+        extendedAttributes: ExtendedAttributeList | None = None,
+    ) -> None:
+        super().__init__(
+            stream,
+            startTok,
+            endTok,
+            nameTok=nameTok,
+            parent=parent,
+            extendedAttributes=extendedAttributes,
+        )
+        self._name = name
+
+    @property
+    def name(self) -> str:
+        return self._name
 
 
 class ExtendedAttribute(Construct):
@@ -402,10 +469,10 @@ class ExtendedAttribute(Construct):
         stream: TokenStream,
         startTok: int,
         endTok: int,
-        kind: int,
+        kind: ExtAttrKind,
         *,
         parent: Construct | None = None,
-        attrTok: int = -1,
+        attrTok: int = NO_TOK,
         attribute: str | None = None,
         valueToks: list[int] | None = None,
         value: str | None = None,
@@ -424,7 +491,7 @@ class ExtendedAttribute(Construct):
         self.valueType = valueType
 
     @property
-    def idlType(self) -> str:  # type: ignore[override]
+    def idlType(self) -> IdlConstructType:
         if self.kind in (EXT_NO_ARGS, EXT_ARG_LIST):
             return "constructor" if self.attribute == "Constructor" else "extended-attribute"
         if self.kind in (
@@ -452,19 +519,37 @@ class ExtendedAttribute(Construct):
         return self.attribute
 
     @property
+    def methodName(self) -> str | None:
+        if self.idlType != "constructor":
+            return None
+        if self.kind == EXT_NO_ARGS:
+            parentName = self.parent.name if self.parent is not None else ""
+            return f"{parentName}()"
+        if self.kind == EXT_ARG_LIST:
+            parentName = self.parent.name if self.parent is not None else ""
+            argStr = self._arguments.argumentNames[0] if self._arguments else ""
+            return f"{parentName}({argStr})"
+        if self.kind == EXT_NAMED_ARG_LIST:
+            argStr = self._arguments.argumentNames[0] if self._arguments else ""
+            return f"{self.value}({argStr})"
+        return f"{self.value}()"
+
+    @property
+    def methodNames(self) -> list[str]:
+        if self.idlType != "constructor":
+            return []
+        if self.kind in (EXT_NO_ARGS, EXT_ARG_LIST):
+            prefix = self.parent.name if self.parent is not None and self.parent.name else ""
+        else:
+            prefix = self.value or ""
+        if self._arguments:
+            return [f"{prefix}({argStr})" for argStr in self._arguments.argumentNames]
+        return [f"{prefix}()"]
+
+    @property
     def normalName(self) -> str | None:
         if self.idlType == "constructor":
-            if self.kind == EXT_NO_ARGS:
-                parentName = self.parent.name if self.parent is not None else ""
-                return f"{parentName}()"
-            if self.kind == EXT_ARG_LIST:
-                parentName = self.parent.name if self.parent is not None else ""
-                argStr = ", ".join(a.name for a in self._arguments.arguments if a.name) if self._arguments else ""
-                return f"{parentName}({argStr})"
-            if self.kind == EXT_NAMED_ARG_LIST:
-                argStr = ", ".join(a.name for a in self._arguments.arguments if a.name) if self._arguments else ""
-                return f"{self.value}({argStr})"
-            return f"{self.value}()"
+            return self.methodName
         return self.attribute
 
     @property
@@ -472,12 +557,12 @@ class ExtendedAttribute(Construct):
         return self._arguments
 
 
-class Argument(Construct):
+class Argument(_NamedConstruct):
     """WebIDL operation / callback / extended-attribute argument."""
 
-    __slots__ = ("_name", "default", "optional", "optionalTok", "type", "variadic", "variadicTok")
+    __slots__ = ("default", "optional", "type", "variadic")
 
-    idlType = "argument"
+    _IDL_TYPE = "argument"
 
     def __init__(
         self,
@@ -491,42 +576,34 @@ class Argument(Construct):
         parent: Construct | None = None,
         extendedAttributes: ExtendedAttributeList | None = None,
         optional: bool = False,
-        optionalTok: int = -1,
         variadic: bool = False,
-        variadicTok: int = -1,
         default: DefaultValue | None = None,
     ) -> None:
         super().__init__(
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
         self.type = argType
-        self._name = name
         self.optional = optional
-        self.optionalTok = optionalTok
         self.variadic = variadic
-        self.variadicTok = variadicTok
         self.default = default
-
-    @property
-    def name(self) -> str:
-        return self._name
 
     @property
     def required(self) -> bool:
         return not self.optional and not self.variadic
 
 
-class Const(Construct):
+class Const(_NamedConstruct):
     """WebIDL `const` construct (interface/mixin/namespace member or legacy top-level)."""
 
-    __slots__ = ("_name", "constTok", "type", "valueIsKeyword", "valueTok")
+    __slots__ = ("type",)
 
-    idlType = "const"
+    _IDL_TYPE = "const"
 
     def __init__(
         self,
@@ -534,12 +611,9 @@ class Const(Construct):
         startTok: int,
         endTok: int,
         *,
-        constTok: int,
         constType: IdlType,
         nameTok: int,
         name: str,
-        valueTok: int,
-        valueIsKeyword: bool = False,
         parent: Construct | None = None,
         extendedAttributes: ExtendedAttributeList | None = None,
     ) -> None:
@@ -547,36 +621,24 @@ class Const(Construct):
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
-        self.constTok = constTok
         self.type = constType
-        self._name = name
-        self.valueTok = valueTok
-        self.valueIsKeyword = valueIsKeyword
-
-    @property
-    def name(self) -> str:
-        return self._name
 
 
-class Attribute(Construct):
+class Attribute(_NamedConstruct):
     """WebIDL attribute member (regular, mixin, readonly, inherit, static, or stringifier)."""
 
     __slots__ = (
-        "_name",
-        "attrKeywordTok",
-        "inheritTok",
         "readonly",
-        "readonlyTok",
-        "staticTok",
         "stringifierTok",
         "type",
     )
 
-    idlType = "attribute"
+    _IDL_TYPE = "attribute"
 
     def __init__(
         self,
@@ -584,37 +646,26 @@ class Attribute(Construct):
         startTok: int,
         endTok: int,
         *,
-        attrKeywordTok: int,
         attrType: IdlType,
         nameTok: int,
         name: str,
         parent: Construct | None = None,
         extendedAttributes: ExtendedAttributeList | None = None,
-        readonlyTok: int = -1,
-        inheritTok: int = -1,
-        staticTok: int = -1,
-        stringifierTok: int = -1,
+        readonly: bool = False,
+        stringifierTok: int = NO_TOK,
     ) -> None:
         super().__init__(
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
-        self.attrKeywordTok = attrKeywordTok
         self.type = attrType
-        self._name = name
-        self.readonlyTok = readonlyTok
-        self.readonly = readonlyTok >= 0
-        self.inheritTok = inheritTok
-        self.staticTok = staticTok
+        self.readonly = readonly
         self.stringifierTok = stringifierTok
-
-    @property
-    def name(self) -> str:
-        return self._name
 
     def targetInfoFields(self) -> TargetInfoFields:
         """Return `TargetInfoFields` for `attribute-info` spans."""
@@ -635,7 +686,6 @@ class Operation(Construct):
         "isConstructor",
         "returnType",
         "specialToks",
-        "staticTok",
         "stringifierTok",
     )
 
@@ -645,14 +695,13 @@ class Operation(Construct):
         startTok: int,
         endTok: int,
         *,
-        idlType: str = "method",
+        idlType: IdlConstructType = "method",
         name: str | None = None,
-        nameTok: int = -1,
+        nameTok: int = NO_TOK,
         returnType: IdlType | None = None,
         arguments: ArgumentList | None = None,
         specialToks: list[int] | None = None,
-        staticTok: int = -1,
-        stringifierTok: int = -1,
+        stringifierTok: int = NO_TOK,
         isConstructor: bool = False,
         parent: Construct | None = None,
         extendedAttributes: ExtendedAttributeList | None = None,
@@ -670,12 +719,11 @@ class Operation(Construct):
         self.returnType = returnType
         self._arguments = arguments
         self.specialToks = specialToks
-        self.staticTok = staticTok
         self.stringifierTok = stringifierTok
         self.isConstructor = isConstructor
 
     @property
-    def idlType(self) -> str:  # type: ignore[override]
+    def idlType(self) -> IdlConstructType:
         return self._idlType
 
     @property
@@ -730,7 +778,7 @@ class IterableMember(Construct):
         self._arguments = arguments
 
     @property
-    def idlType(self) -> str:  # type: ignore[override]
+    def idlType(self) -> IdlConstructType:
         return "async-iterable" if self.isAsync else "iterable"
 
     @property
@@ -745,9 +793,9 @@ class IterableMember(Construct):
 class MaplikeMember(Construct):
     """WebIDL `[readonly] maplike<K, V>` interface member."""
 
-    __slots__ = ("keyType", "keywordTok", "readonly", "readonlyTok", "valueType")
+    __slots__ = ("keyType", "keywordTok", "readonly", "valueType")
 
-    idlType = "maplike"
+    _IDL_TYPE = "maplike"
 
     def __init__(
         self,
@@ -758,7 +806,7 @@ class MaplikeMember(Construct):
         keywordTok: int,
         keyType: IdlType,
         valueType: IdlType,
-        readonlyTok: int = -1,
+        readonly: bool = False,
         parent: Construct | None = None,
         extendedAttributes: ExtendedAttributeList | None = None,
     ) -> None:
@@ -766,8 +814,7 @@ class MaplikeMember(Construct):
         self.keywordTok = keywordTok
         self.keyType = keyType
         self.valueType = valueType
-        self.readonlyTok = readonlyTok
-        self.readonly = readonlyTok >= 0
+        self.readonly = readonly
 
     @property
     def name(self) -> str:
@@ -777,9 +824,9 @@ class MaplikeMember(Construct):
 class SetlikeMember(Construct):
     """WebIDL `[readonly] setlike<T>` interface member."""
 
-    __slots__ = ("keywordTok", "readonly", "readonlyTok", "type")
+    __slots__ = ("keywordTok", "readonly", "type")
 
-    idlType = "setlike"
+    _IDL_TYPE = "setlike"
 
     def __init__(
         self,
@@ -789,27 +836,26 @@ class SetlikeMember(Construct):
         *,
         keywordTok: int,
         elemType: IdlType,
-        readonlyTok: int = -1,
+        readonly: bool = False,
         parent: Construct | None = None,
         extendedAttributes: ExtendedAttributeList | None = None,
     ) -> None:
         super().__init__(stream, startTok, endTok, parent=parent, extendedAttributes=extendedAttributes)
         self.keywordTok = keywordTok
         self.type = elemType
-        self.readonlyTok = readonlyTok
-        self.readonly = readonlyTok >= 0
+        self.readonly = readonly
 
     @property
     def name(self) -> str:
         return "__setlike__"
 
 
-class DictionaryMember(Construct):
+class DictionaryMember(_NamedConstruct):
     """WebIDL dictionary member (`[ExtAttrs] [required] TypeWithExtAttrs Name [Default] ;`)."""
 
-    __slots__ = ("_name", "default", "required", "requiredTok", "type")
+    __slots__ = ("default", "required", "type")
 
-    idlType = "dict-member"
+    _IDL_TYPE = "dict-member"
 
     def __init__(
         self,
@@ -820,7 +866,7 @@ class DictionaryMember(Construct):
         memberType: IdlType,
         nameTok: int,
         name: str,
-        requiredTok: int = -1,
+        required: bool = False,
         default: DefaultValue | None = None,
         parent: Construct | None = None,
         extendedAttributes: ExtendedAttributeList | None = None,
@@ -829,19 +875,14 @@ class DictionaryMember(Construct):
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
         self.type = memberType
-        self._name = name
-        self.requiredTok = requiredTok
-        self.required = requiredTok >= 0
+        self.required = required
         self.default = default
-
-    @property
-    def name(self) -> str:
-        return self._name
 
     def targetInfoFields(self) -> TargetInfoFields:
         """Return `TargetInfoFields` for `dict-member-info` spans."""
@@ -854,8 +895,8 @@ class DictionaryMember(Construct):
         )
 
 
-class _ContainerConstruct(Construct):
-    """Shared member-query helpers for Interface, Mixin, and Namespace."""
+class _ContainerConstruct(_NamedConstruct):
+    """Shared member-query helpers for Interface, Namespace, and Dictionary."""
 
     __slots__ = ("members",)
 
@@ -919,16 +960,12 @@ class Interface(_ContainerConstruct):
     """WebIDL `interface` or `interface mixin` construct."""
 
     __slots__ = (
-        "_name",
         "inheritance",
-        "interfaceTok",
         "isMixin",
-        "mixinTok",
         "partial",
-        "partialTok",
     )
 
-    idlType = "interface"
+    _IDL_TYPE = "interface"
 
     def __init__(
         self,
@@ -936,12 +973,11 @@ class Interface(_ContainerConstruct):
         startTok: int,
         endTok: int,
         *,
-        interfaceTok: int,
         nameTok: int,
         name: str,
         members: list[Construct],
-        partialTok: int = -1,
-        mixinTok: int = -1,
+        partial: bool = False,
+        isMixin: bool = False,
         inheritance: Inheritance | None = None,
         parent: Construct | None = None,
         extendedAttributes: ExtendedAttributeList | None = None,
@@ -950,30 +986,23 @@ class Interface(_ContainerConstruct):
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
-        self.interfaceTok = interfaceTok
-        self._name = name
-        self.partialTok = partialTok
-        self.partial = partialTok >= 0
-        self.mixinTok = mixinTok
-        self.isMixin = mixinTok >= 0
+        self.partial = partial
+        self.isMixin = isMixin
         self.inheritance = inheritance
         self.members = [*self.constructors, *members]
-
-    @property
-    def name(self) -> str:
-        return self._name
 
 
 class Namespace(_ContainerConstruct):
     """WebIDL `namespace` construct."""
 
-    __slots__ = ("_name", "namespaceTok", "partial", "partialTok")
+    __slots__ = ("partial",)
 
-    idlType = "namespace"
+    _IDL_TYPE = "namespace"
 
     def __init__(
         self,
@@ -981,11 +1010,10 @@ class Namespace(_ContainerConstruct):
         startTok: int,
         endTok: int,
         *,
-        namespaceTok: int,
         nameTok: int,
         name: str,
         members: list[Construct],
-        partialTok: int = -1,
+        partial: bool = False,
         parent: Construct | None = None,
         extendedAttributes: ExtendedAttributeList | None = None,
     ) -> None:
@@ -993,27 +1021,21 @@ class Namespace(_ContainerConstruct):
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
-        self.namespaceTok = namespaceTok
-        self._name = name
-        self.partialTok = partialTok
-        self.partial = partialTok >= 0
+        self.partial = partial
         self.members = members
 
-    @property
-    def name(self) -> str:
-        return self._name
 
-
-class Dictionary(Construct):
+class Dictionary(_ContainerConstruct):
     """WebIDL `dictionary` construct."""
 
-    __slots__ = ("_name", "dictionaryTok", "inheritance", "members", "partial", "partialTok")
+    __slots__ = ("inheritance", "partial", "partials")
 
-    idlType = "dictionary"
+    _IDL_TYPE = "dictionary"
 
     def __init__(
         self,
@@ -1021,11 +1043,10 @@ class Dictionary(Construct):
         startTok: int,
         endTok: int,
         *,
-        dictionaryTok: int,
         nameTok: int,
         name: str,
         members: list[Construct],
-        partialTok: int = -1,
+        partial: bool = False,
         inheritance: Inheritance | None = None,
         parent: Construct | None = None,
         extendedAttributes: ExtendedAttributeList | None = None,
@@ -1034,26 +1055,44 @@ class Dictionary(Construct):
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
-        self.dictionaryTok = dictionaryTok
-        self._name = name
-        self.partialTok = partialTok
-        self.partial = partialTok >= 0
+        self.partial = partial
         self.inheritance = inheritance
         self.members = members
+        self.partials: list[Dictionary] = []
 
-    @property
-    def name(self) -> str:
-        return self._name
+    def hasRequiredMembers(
+        self,
+        symbolTable: t.Mapping[str, Construct],
+        _seen: set[str] | None = None,
+        *,
+        unknownIsRequired: bool = False,
+    ) -> bool:
+        """
+        Return True if this dictionary (including any linked partial dictionaries) or any
+        ancestor dictionary has a `required` member.
 
-    def hasRequiredMembers(self, symbolTable: t.Mapping[str, Construct], _seen: set[str] | None = None) -> bool:
-        """Return True if this dictionary or any ancestor dictionary has a `required` member."""
+        When `unknownIsRequired=True`, also returns True if the base definition is missing
+        (a `partial`-only dictionary or an external inherited base not in `symbolTable`),
+        avoiding false-positive "must be marked optional" errors.
+        """
+        if self.partial:
+            canonical = symbolTable.get(self._name)
+            if isinstance(canonical, Dictionary) and canonical is not self:
+                return canonical.hasRequiredMembers(symbolTable, _seen, unknownIsRequired=unknownIsRequired)
         for member in self.members:
             if isinstance(member, DictionaryMember) and member.required:
                 return True
+        for partialDict in self.partials:
+            for member in partialDict.members:
+                if isinstance(member, DictionaryMember) and member.required:
+                    return True
+        if self.partial:
+            return unknownIsRequired
         if self.inheritance is None:
             return False
         seen = _seen if _seen is not None else {self._name}
@@ -1063,34 +1102,16 @@ class Dictionary(Construct):
         base = symbolTable.get(baseName)
         if isinstance(base, Dictionary):
             seen.add(baseName)
-            return base.hasRequiredMembers(symbolTable, seen)
-        return False
-
-    def __len__(self) -> int:
-        return len(self.members)
-
-    def __iter__(self) -> t.Iterator[Construct]:
-        return iter(self.members)
-
-    def __reversed__(self) -> t.Iterator[Construct]:
-        return reversed(self.members)
-
-    def findMember(self, name: str) -> Construct | None:
-        for member in reversed(self.members):
-            if member.name == name:
-                return member
-        return None
-
-    def findMembers(self, name: str) -> list[Construct]:
-        return [member for member in self.members if member.name == name]
+            return base.hasRequiredMembers(symbolTable, seen, unknownIsRequired=unknownIsRequired)
+        return unknownIsRequired
 
 
-class Enum(Construct):
+class Enum(_NamedConstruct):
     """WebIDL `enum` construct."""
 
-    __slots__ = ("_name", "enumTok", "valueToks")
+    __slots__ = ("valueToks",)
 
-    idlType = "enum"
+    _IDL_TYPE = "enum"
 
     def __init__(
         self,
@@ -1098,7 +1119,6 @@ class Enum(Construct):
         startTok: int,
         endTok: int,
         *,
-        enumTok: int,
         nameTok: int,
         name: str,
         valueToks: list[int],
@@ -1109,25 +1129,20 @@ class Enum(Construct):
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
-        self.enumTok = enumTok
-        self._name = name
         self.valueToks = valueToks
 
-    @property
-    def name(self) -> str:
-        return self._name
 
-
-class Typedef(Construct):
+class Typedef(_NamedConstruct):
     """WebIDL `typedef` construct."""
 
-    __slots__ = ("_name", "type", "typedefTok")
+    __slots__ = ("type",)
 
-    idlType = "typedef"
+    _IDL_TYPE = "typedef"
 
     def __init__(
         self,
@@ -1135,7 +1150,6 @@ class Typedef(Construct):
         startTok: int,
         endTok: int,
         *,
-        typedefTok: int,
         targetType: IdlType,
         nameTok: int,
         name: str,
@@ -1146,25 +1160,20 @@ class Typedef(Construct):
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
-        self.typedefTok = typedefTok
         self.type = targetType
-        self._name = name
-
-    @property
-    def name(self) -> str:
-        return self._name
 
 
-class Callback(Construct):
+class Callback(_NamedConstruct):
     """WebIDL `callback` function or `callback interface` construct."""
 
-    __slots__ = ("_arguments", "_name", "callbackTok", "interface", "returnType")
+    __slots__ = ("_arguments", "interface", "returnType")
 
-    idlType = "callback"
+    _IDL_TYPE = "callback"
 
     def __init__(
         self,
@@ -1172,7 +1181,6 @@ class Callback(Construct):
         startTok: int,
         endTok: int,
         *,
-        callbackTok: int,
         nameTok: int,
         name: str,
         returnType: IdlType | None = None,
@@ -1185,19 +1193,14 @@ class Callback(Construct):
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
-        self.callbackTok = callbackTok
-        self._name = name
         self.returnType = returnType
         self._arguments = arguments
         self.interface = interface
-
-    @property
-    def name(self) -> str:
-        return self._name
 
     @property
     def arguments(self) -> ArgumentList | None:
@@ -1243,12 +1246,12 @@ class Callback(Construct):
         return result
 
 
-class ImplementsStatement(Construct):
+class ImplementsStatement(_NamedConstruct):
     """Legacy WebIDL `A implements B;` statement."""
 
-    __slots__ = ("_name", "implements", "implementsTok", "keywordTok")
+    __slots__ = ("implements", "implementsTok")
 
-    idlType = "implements"
+    _IDL_TYPE = "implements"
 
     def __init__(
         self,
@@ -1258,7 +1261,6 @@ class ImplementsStatement(Construct):
         *,
         nameTok: int,
         name: str,
-        keywordTok: int,
         implementsTok: int,
         implements: str,
         parent: Construct | None = None,
@@ -1268,26 +1270,21 @@ class ImplementsStatement(Construct):
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
-        self._name = name
-        self.keywordTok = keywordTok
         self.implementsTok = implementsTok
         self.implements = implements
 
-    @property
-    def name(self) -> str:
-        return self._name
 
-
-class IncludesStatement(Construct):
+class IncludesStatement(_NamedConstruct):
     """WebIDL `A includes B;` statement."""
 
-    __slots__ = ("_name", "includes", "includesTok", "keywordTok")
+    __slots__ = ("includes", "includesTok")
 
-    idlType = "includes"
+    _IDL_TYPE = "includes"
 
     def __init__(
         self,
@@ -1297,7 +1294,6 @@ class IncludesStatement(Construct):
         *,
         nameTok: int,
         name: str,
-        keywordTok: int,
         includesTok: int,
         includes: str,
         parent: Construct | None = None,
@@ -1307,18 +1303,13 @@ class IncludesStatement(Construct):
             stream,
             startTok,
             endTok,
+            name=name,
             nameTok=nameTok,
             parent=parent,
             extendedAttributes=extendedAttributes,
         )
-        self._name = name
-        self.keywordTok = keywordTok
         self.includesTok = includesTok
         self.includes = includes
-
-    @property
-    def name(self) -> str:
-        return self._name
 
 
 class SyntaxErrorConstruct(Construct):
@@ -1326,4 +1317,4 @@ class SyntaxErrorConstruct(Construct):
 
     __slots__ = ()
 
-    idlType = "unknown"
+    _IDL_TYPE = "unknown"

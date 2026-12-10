@@ -7,6 +7,7 @@ from collections import defaultdict
 
 from . import config, constants, h, t
 from . import messages as m
+from .translate import _t
 
 
 @dataclasses.dataclass
@@ -78,7 +79,7 @@ class NormalBiblioEntry(BiblioEntry):
             etAl = True
 
         if s != "":
-            s += "; et al. " if etAl else ". "
+            s += _t("; et al. ") if etAl else ". "
         ret.append(s)
 
         if self.url:
@@ -101,7 +102,7 @@ class NormalBiblioEntry(BiblioEntry):
         ret.append(s)
 
         if self.url:
-            ret.append("URL: ")
+            ret.append(_t("URL: "))
             ret.append(h.E.a({"href": self.url}, self.url))
 
         return h.E.inline({}, *ret)
@@ -145,7 +146,8 @@ class SpecBiblioEntry(BiblioEntry):
         return h.E.inline(
             {},
             self.title,
-            " URL: ",
+            " ",
+            _t("URL: "),
             h.E.a({"href": self.url}, self.url),
         )
 
@@ -196,7 +198,7 @@ class AliasBiblioEntry(BiblioEntry):
         return True
 
     def toHTML(self) -> t.ElementT:
-        return h.E.small({}, f"(alias of {self.aliasOf})")
+        return h.E.small({}, _t("(alias of {target})").format(target=self.aliasOf))
 
 
 def processSpecrefBiblioFile(text: str, storage: t.BiblioStorageT, order: int) -> t.BiblioStorageT:
@@ -234,7 +236,7 @@ def processSpecrefBiblioFile(text: str, storage: t.BiblioStorageT, order: int) -
     """
     try:
         datas = json.loads(text)
-    except Exception as e:
+    except json.JSONDecodeError as e:
         m.die(f"Couldn't read the local JSON file:\n{e}")
         return storage
 
@@ -600,13 +602,11 @@ def dedupBiblioReferences(doc: t.SpecT) -> None:
 
 
 def processBiblioLinks(doc: t.SpecT) -> None:
-    biblioLinks = [
+    biblioLinks = h.sortInDocumentOrder(
         el
         for el in h.findByAttr(doc, "data-link-type", ordered=False)
         if el.tag == "a" and el.get("data-link-type") == "biblio"
-    ]
-    if len(biblioLinks) > 1 and doc.document.index is not None:
-        biblioLinks = doc.document.index.sortInDocumentOrder(biblioLinks)
+    )
     for el in biblioLinks:
         if el.bsLt:
             linkText = el.bsLt
@@ -614,7 +614,7 @@ def processBiblioLinks(doc: t.SpecT) -> None:
             linkText = el.textContent()
         linkText = h.foldWhitespace(linkText)
         if len(linkText) == 0:
-            m.die(f"Autolink {h.outerHTML(el)} has no linktext.", el=el)
+            m.die("Autolink has no linktext.", el=el)
             continue
         if linkText[0] == "[" and linkText[-1] == "]":
             linkText = linkText[1:-1]

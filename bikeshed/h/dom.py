@@ -1,8 +1,6 @@
 # pylint: disable=protected-access
 from __future__ import annotations
 
-import enum
-import functools
 import hashlib
 import html
 import re
@@ -10,7 +8,8 @@ import re
 from .. import t
 from ..messages import die, warn
 from . import elements, parser
-from .tree import INDEXED_ATTRS, INDEXED_BS_ATTRS, DocumentIndex, Element, _orderKey
+from .index import INDEXED_ATTRS, INDEXED_BS_ATTRS, DocumentIndex, _orderKey
+from .tree import Element
 
 
 def unescape(string: str) -> str:
@@ -24,8 +23,33 @@ def unescape(string: str) -> str:
 
 def _getIndex(context: t.SpecT | Element) -> DocumentIndex | None:
     if isinstance(context, Element):
-        return None
+        idx = context.index
+        return idx if idx is not None and context is idx.root else None
     return context.document.index
+
+
+@t.overload
+def sortInDocumentOrder(els: t.Iterable[Element]) -> list[Element]: ...
+
+
+@t.overload
+def sortInDocumentOrder[T](els: t.Iterable[T], *, key: t.Callable[[T], Element]) -> list[T]: ...
+
+
+def sortInDocumentOrder(
+    els: t.Iterable[t.Any],
+    *,
+    key: t.Callable[[t.Any], Element] | None = None,
+) -> list[t.Any]:
+    """Return `els` sorted in DOM document order using each element's `_sibOrder` path."""
+    res = list(els)
+    if len(res) <= 1:
+        return res
+    if key is None:
+        res.sort(key=_orderKey)
+    else:
+        res.sort(key=lambda x: _orderKey(key(x)))
+    return res
 
 
 def findByTag(context: t.SpecT | Element, *tags: str, ordered: bool = True) -> list[Element]:
@@ -87,28 +111,119 @@ def findFirstByClass(context: t.SpecT | Element, cls: str) -> Element | None:
     return None
 
 
-def findByAttr(context: t.SpecT | Element, attr: str, *, ordered: bool = True) -> list[Element]:
+def findByAttr(context: t.SpecT | Element, *attrs: str, ordered: bool = True) -> list[Element]:
+    if not attrs:
+        return []
     idx = _getIndex(context)
-    if idx is not None and (attr == "id" or attr in INDEXED_ATTRS):
+    if len(attrs) == 1:
+        attr = attrs[0]
+        if idx is not None and (attr == "id" or attr in INDEXED_ATTRS):
+            if ordered:
+                return idx.byAttrOrdered(attr)
+            if attr == "id":
+                return [el for b in idx.byId.values() for el in b]
+            b = idx.byAttr.get(attr)
+            return list(b) if b else []
+        root = context if isinstance(context, Element) else context.document
+        return [el for el in root.iterElements() if el.hasAttr(attr)]
+    if idx is not None and all(a == "id" or a in INDEXED_ATTRS for a in attrs):
         if ordered:
-            return idx.byAttrOrdered(attr)
-        if attr == "id":
-            return [el for b in idx.byId.values() for el in b]
-        b = idx.byAttr.get(attr)
-        return list(b) if b else []
+            return idx.byAttrsOrdered(*attrs)
+        seen: dict[Element, None] = {}
+        for attr in attrs:
+            if attr == "id":
+                for b in idx.byId.values():
+                    seen.update(b)
+            elif b := idx.byAttr.get(attr):
+                seen.update(b)
+        return list(seen)
     root = context if isinstance(context, Element) else context.document
-    return [el for el in root.iterElements() if el.hasAttr(attr)]
+    return [el for el in root.iterElements() if el.hasAnyAttr(*attrs)]
 
 
-def findByBs(context: t.SpecT | Element, bsAttr: str, *, ordered: bool = True) -> list[Element]:
+def findByBs(context: t.SpecT | Element, *bsAttrs: str, ordered: bool = True) -> list[Element]:
+    if not bsAttrs:
+        return []
     idx = _getIndex(context)
-    if idx is not None and bsAttr in INDEXED_BS_ATTRS:
+    if len(bsAttrs) == 1:
+        bsAttr = bsAttrs[0]
+        if idx is not None and bsAttr in INDEXED_BS_ATTRS:
+            if ordered:
+                return idx.byBsOrdered(bsAttr)
+            b = idx.byBs.get(bsAttr)
+            return list(b) if b else []
+        root = context if isinstance(context, Element) else context.document
+        return [el for el in root.iterElements() if el.hasAttr(bsAttr)]
+    if idx is not None and all(a in INDEXED_BS_ATTRS for a in bsAttrs):
         if ordered:
-            return idx.byBsOrdered(bsAttr)
-        b = idx.byBs.get(bsAttr)
-        return list(b) if b else []
+            return idx.byBsesOrdered(*bsAttrs)
+        seen: dict[Element, None] = {}
+        for bsAttr in bsAttrs:
+            if b := idx.byBs.get(bsAttr):
+                seen.update(b)
+        return list(seen)
     root = context if isinstance(context, Element) else context.document
-    return [el for el in root.iterElements() if el.hasAttr(bsAttr)]
+    return [el for el in root.iterElements() if el.hasAnyAttr(*bsAttrs)]
+
+
+def findUnion(
+    context: t.SpecT | Element,
+    *,
+    tags: t.Collection[str] = (),
+    classes: t.Collection[str] = (),
+    attrs: t.Collection[str] = (),
+    bsAttrs: t.Collection[str] = (),
+    ordered: bool = True,
+) -> list[Element]:
+    """Return deduplicated elements matching any of the given tags, classes, attrs, or bs-* attrs."""
+    if not (tags or classes or attrs or bsAttrs):
+        return []
+    idx = _getIndex(context)
+    if (
+        idx is not None
+        and (not attrs or all(a == "id" or a in INDEXED_ATTRS for a in attrs))
+        and (not bsAttrs or all(a in INDEXED_BS_ATTRS for a in bsAttrs))
+    ):
+        seen: dict[Element, None] = {}
+        if tags:
+            byTag = idx.byTag
+            for tag in tags:
+                if b := byTag.get(tag):
+                    seen.update(b)
+        if classes:
+            byClass = idx.byClass
+            for cls in classes:
+                if b := byClass.get(cls):
+                    seen.update(b)
+        if attrs:
+            byAttr = idx.byAttr
+            for attr in attrs:
+                if attr == "id":
+                    for b in idx.byId.values():
+                        seen.update(b)
+                elif b := byAttr.get(attr):
+                    seen.update(b)
+        if bsAttrs:
+            byBs = idx.byBs
+            for bsAttr in bsAttrs:
+                if b := byBs.get(bsAttr):
+                    seen.update(b)
+        if ordered and len(seen) > 1:
+            return sorted(seen, key=_orderKey)
+        return list(seen)
+    root = context if isinstance(context, Element) else context.document
+    tagSet = frozenset(tags) if tags else None
+    classSet = frozenset(classes) if classes else None
+    allAttrs = (*attrs, *bsAttrs)
+    res: list[Element] = []
+    for el in root.iterElements():
+        if (
+            (tagSet is not None and el._tag in tagSet)
+            or (classSet is not None and el.classes is not None and not el.classes.isdisjoint(classSet))
+            or (allAttrs and el.hasAnyAttr(*allAttrs))
+        ):
+            res.append(el)
+    return res
 
 
 def findByLangClass(doc: t.SpecT) -> list[Element]:
@@ -212,519 +327,6 @@ def idMap(doc: t.SpecT) -> dict[str, Element]:
     return {el.attrs["id"]: el for el in doc.document.iterElements() if el.attrs is not None and "id" in el.attrs}
 
 
-# ---------------------------------------------------------------------------
-# Pure-Python CSS selector fallback (for extensions and uncommon queries)
-# ---------------------------------------------------------------------------
-
-_CSS_UNESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6}\s?|.)")
-
-
-def _unescapeCSSIdent(s: str) -> str:
-    if "\\" not in s:
-        return s
-
-    def _repl(m: re.Match[str]) -> str:
-        tok = m.group(1)
-        if tok[0] in "0123456789abcdefABCDEF":
-            return chr(int(tok.strip(), 16))
-        return tok
-
-    return _CSS_UNESCAPE_RE.sub(_repl, s)
-
-
-_VALID_ATTR_OPS = frozenset({"=", "~=", "^=", "$=", "*=", "|="})
-
-
-class _AttrTest(t.NamedTuple):
-    name: str
-    op: str
-    value: str
-
-
-class _SimpleSelector(t.NamedTuple):
-    tag: str | None
-    idVal: str | None
-    classes: tuple[str, ...]
-    attrs: tuple[_AttrTest, ...]
-    empty: bool
-    firstChild: bool
-    nthChildren: tuple[int, ...]
-    nots: tuple[_SimpleSelector, ...]
-
-
-class _Combinator(enum.Enum):
-    NONE = 0
-    DESCENDANT = 1
-    CHILD = 2
-
-
-class _SelectorStep(t.NamedTuple):
-    combinator: _Combinator
-    simple: _SimpleSelector
-
-
-type _ComplexSelT = tuple[_SelectorStep, ...]
-
-
-class _BucketKind(enum.Enum):
-    NONE = 0
-    ALL_ID = 1
-    CLASS = 2
-    BS = 3
-    ATTR = 4
-    TAG = 5
-
-
-def _parseSimpleSelector(s: str, pos: int) -> tuple[_SimpleSelector, int]:
-    n = len(s)
-    tag: str | None = None
-    idVal: str | None = None
-    classes: list[str] = []
-    attrs: list[_AttrTest] = []
-    empty = False
-    firstChild = False
-    nthChildren: list[int] = []
-    nots: list[_SimpleSelector] = []
-
-    if pos < n and s[pos] == "*":
-        pos += 1
-    elif pos < n and (s[pos].isalpha() or s[pos] in "_-"):
-        start = pos
-        while pos < n and (s[pos].isalnum() or s[pos] in "_-|"):
-            pos += 1
-        rawTag = s[start:pos]
-        if "|" in rawTag:
-            _, _, rawTag = rawTag.partition("|")
-        tag = rawTag
-
-    while pos < n:
-        ch = s[pos]
-        if ch in " \t\n\r,>":
-            break
-        if ch == ")":
-            break
-        if ch == ".":
-            pos += 1
-            start = pos
-            while pos < n and (s[pos].isalnum() or s[pos] in "_-\\"):
-                if s[pos] == "\\" and pos + 1 < n:
-                    pos += 2
-                else:
-                    pos += 1
-            classes.append(_unescapeCSSIdent(s[start:pos]))
-        elif ch == "#":
-            pos += 1
-            start = pos
-            while pos < n and (s[pos].isalnum() or s[pos] in "_-\\"):
-                if s[pos] == "\\" and pos + 1 < n:
-                    pos += 2
-                else:
-                    pos += 1
-            idVal = _unescapeCSSIdent(s[start:pos])
-        elif ch == "[":
-            pos += 1
-            while pos < n and s[pos].isspace():
-                pos += 1
-            start = pos
-            while pos < n and s[pos] not in "=^$*~|] \t\n\r":
-                pos += 1
-            attrName = s[start:pos]
-            if not attrName:
-                msg = f"Expected attribute name in selector '{s}'"
-                raise ValueError(msg)
-            while pos < n and s[pos].isspace():
-                pos += 1
-            if pos < n and s[pos] == "]":
-                pos += 1
-                attrs.append(_AttrTest(attrName, "", ""))
-            else:
-                opStart = pos
-                if pos < n and s[pos] in "^$*~|":
-                    pos += 1
-                if pos < n and s[pos] == "=":
-                    pos += 1
-                op = s[opStart:pos]
-                if op not in _VALID_ATTR_OPS:
-                    msg = f"Invalid attribute operator '{op}' in selector '{s}'"
-                    raise ValueError(msg)
-                while pos < n and s[pos].isspace():
-                    pos += 1
-                if pos < n and s[pos] in ('"', "'"):
-                    q = s[pos]
-                    pos += 1
-                    valChars: list[str] = []
-                    while pos < n and s[pos] != q:
-                        if s[pos] == "\\" and pos + 1 < n:
-                            valChars.append(s[pos : pos + 2])
-                            pos += 2
-                        else:
-                            valChars.append(s[pos])
-                            pos += 1
-                    if pos >= n or s[pos] != q:
-                        msg = f"Unclosed attribute quote in selector '{s}'"
-                        raise ValueError(msg)
-                    pos += 1  # skip closing quote
-                    attrVal = _unescapeCSSIdent("".join(valChars))
-                else:
-                    vStart = pos
-                    while pos < n and s[pos] not in "] \t\n\r":
-                        if s[pos] == "\\" and pos + 1 < n:
-                            pos += 2
-                        else:
-                            pos += 1
-                    attrVal = _unescapeCSSIdent(s[vStart:pos])
-                while pos < n and s[pos].isspace():
-                    pos += 1
-                if pos >= n or s[pos] != "]":
-                    msg = f"Unclosed '[' in selector '{s}'"
-                    raise ValueError(msg)
-                pos += 1
-                attrs.append(_AttrTest(attrName, op, attrVal))
-        elif ch == ":":
-            pos += 1
-            start = pos
-            while pos < n and (s[pos].isalnum() or s[pos] == "-"):
-                pos += 1
-            pName = s[start:pos]
-            if pName == "not":
-                if pos >= n or s[pos] != "(":
-                    msg = f"Expected '(' after ':not' in selector '{s}'"
-                    raise ValueError(msg)
-                pos += 1
-                while pos < n and s[pos].isspace():
-                    pos += 1
-                inner, pos = _parseSimpleSelector(s, pos)
-                while pos < n and s[pos].isspace():
-                    pos += 1
-                if pos >= n or s[pos] != ")":
-                    msg = f"Unclosed ':not(' in selector '{s}'"
-                    raise ValueError(msg)
-                pos += 1
-                nots.append(inner)
-            elif pName == "nth-child":
-                if pos >= n or s[pos] != "(":
-                    msg = f"Expected '(' after ':nth-child' in selector '{s}'"
-                    raise ValueError(msg)
-                pos += 1
-                argStart = pos
-                while pos < n and s[pos] != ")":
-                    pos += 1
-                if pos >= n:
-                    msg = f"Unclosed ':nth-child(' in selector '{s}'"
-                    raise ValueError(msg)
-                arg = s[argStart:pos].strip()
-                pos += 1
-                try:
-                    nthIdx = int(arg)
-                except ValueError:
-                    msg = f"Unsupported :nth-child({arg}) argument in selector '{s}' (only integers are supported)"
-                    raise ValueError(msg) from None
-                nthChildren.append(nthIdx)
-            elif pName == "empty":
-                empty = True
-            elif pName == "first-child":
-                firstChild = True
-            else:
-                msg = f"Unsupported pseudo-class ':{pName}' in selector '{s}'"
-                raise ValueError(msg)
-        else:
-            msg = f"Unexpected character '{ch}' at position {pos} in selector '{s}'"
-            raise ValueError(msg)
-
-    return (
-        _SimpleSelector(tag, idVal, tuple(classes), tuple(attrs), empty, firstChild, tuple(nthChildren), tuple(nots)),
-        pos,
-    )
-
-
-@functools.lru_cache(maxsize=256)
-def _compileSelector(sel: str) -> tuple[_ComplexSelT, ...]:
-    n = len(sel)
-    pos = 0
-    branches: list[_ComplexSelT] = []
-    while pos < n:
-        while pos < n and sel[pos].isspace():
-            pos += 1
-        if pos >= n:
-            break
-        parts: list[_SelectorStep] = []
-        comb = _Combinator.NONE
-        while pos < n:
-            simple, newPos = _parseSimpleSelector(sel, pos)
-            if newPos == pos:
-                msg = f"Failed to parse selector '{sel}' at position {pos}"
-                raise ValueError(msg)
-            pos = newPos
-            parts.append(_SelectorStep(comb, simple))
-            ws = False
-            while pos < n and sel[pos].isspace():
-                ws = True
-                pos += 1
-            if pos >= n or sel[pos] == ",":
-                if pos < n and sel[pos] == ",":
-                    pos += 1
-                break
-            if sel[pos] == ">":
-                comb = _Combinator.CHILD
-                pos += 1
-                while pos < n and sel[pos].isspace():
-                    pos += 1
-            elif ws:
-                comb = _Combinator.DESCENDANT
-            else:
-                msg = f"Unexpected token at position {pos} in selector '{sel}'"
-                raise ValueError(msg)
-        branches.append(tuple(parts))
-    return tuple(branches)
-
-
-def _matchSimple(el: Element, simple: _SimpleSelector) -> bool:
-    tag, idVal, classes, attrs, empty, firstChild, nthChildren, nots = simple
-    if tag is not None and el._tag != tag:
-        return False
-    if idVal is not None:
-        if el.attrs is None or el.attrs.get("id") != idVal:
-            return False
-    if classes:
-        elClasses = el.classes
-        if elClasses is None:
-            return False
-        for c in classes:
-            if c not in elClasses:
-                return False
-    if attrs:
-        for attrName, op, expected in attrs:
-            val = el.get(attrName)
-            if val is None:
-                return False
-            if op == "":
-                continue
-            if op == "=":
-                if val != expected:
-                    return False
-            elif op == "~=":
-                if expected not in val.split():
-                    return False
-            elif op == "^=":
-                if not expected or not val.startswith(expected):
-                    return False
-            elif op == "$=":
-                if not expected or not val.endswith(expected):
-                    return False
-            elif op == "*=":
-                if not expected or expected not in val:
-                    return False
-            elif op == "|=":
-                if val != expected and not val.startswith(expected + "-"):
-                    return False
-    if empty and el.children:
-        return False
-    if firstChild:
-        parent = el.parent
-        if parent is None or parent.firstChildElement() is not el:
-            return False
-    if nthChildren:
-        if el.parent is None:
-            return False
-        for targetIdx in nthChildren:
-            if targetIdx < 1:
-                return False
-            count = 1
-            cur = el._prevEl
-            while cur is not None:
-                count += 1
-                if count > targetIdx:
-                    return False
-                cur = cur._prevEl
-            if count != targetIdx:
-                return False
-    if nots:
-        for neg in nots:
-            if _matchSimple(el, neg):
-                return False
-    return True
-
-
-def _matchComplexAt(cur: Element, branch: _ComplexSelT, idx: int, root: Element) -> bool:
-    """Recursively match `branch[0..idx]` against `cur` (which already matched `branch[idx].simple`)."""
-    if idx == 0:
-        return True
-    # Ancestor combinators must stay within `root` (though `root` itself can match an ancestor part).
-    if cur is root:
-        return False
-    comb = branch[idx].combinator
-    targetSimple = branch[idx - 1].simple
-    if comb is _Combinator.CHILD:
-        parent = cur.parent
-        return (
-            parent is not None and _matchSimple(parent, targetSimple) and _matchComplexAt(parent, branch, idx - 1, root)
-        )
-    # Descendant combinator: try every matching ancestor up to `root` so left-side combinators can backtrack.
-    parent = cur.parent
-    while parent is not None:
-        if _matchSimple(parent, targetSimple) and _matchComplexAt(parent, branch, idx - 1, root):
-            return True
-        if parent is root:
-            break
-        parent = parent.parent
-    return False
-
-
-def _matchComplex(el: Element, branch: _ComplexSelT, root: Element) -> bool:
-    if not _matchSimple(el, branch[-1].simple):
-        return False
-    if len(branch) == 1:
-        return True
-    return _matchComplexAt(el, branch, len(branch) - 1, root)
-
-
-def _indexedCandidates(idx: DocumentIndex, simple: _SimpleSelector) -> list[Element] | None:
-    """Pick the narrowest DocumentIndex bucket for the rightmost simple selector, if any."""
-    tag, idVal, classes, attrs, _, _, _, _ = simple
-    if idVal is not None:
-        return idx.byIdOrdered(idVal)
-    # Pick smallest bucket among classes, indexed attrs, indexed bs-attrs, id, and tag.
-    bestLen: int | None = None
-    bestKind = _BucketKind.NONE
-    bestKey: str = ""
-
-    def consider(bucket: dict[Element, None] | None, kind: _BucketKind, key: str) -> bool:
-        """Consider `bucket` as candidate source; returns False if bucket is empty (impossible match)."""
-        nonlocal bestLen, bestKind, bestKey
-        if not bucket:
-            return False
-        blen = len(bucket)
-        if bestLen is None or blen < bestLen:
-            bestLen = blen
-            bestKind = kind
-            bestKey = key
-        return True
-
-    if classes:
-        for c in classes:
-            if not consider(idx.byClass.get(c), _BucketKind.CLASS, c):
-                return []
-    if attrs:
-        for attrName, op, expected in attrs:
-            if attrName == "id":
-                if op == "=":
-                    return idx.byIdOrdered(expected)
-                if not idx.byId:
-                    return []
-                idCount = len(idx.byId)
-                if bestLen is None or idCount < bestLen:
-                    bestLen = idCount
-                    bestKind = _BucketKind.ALL_ID
-                    bestKey = ""
-            elif attrName == "class" and op == "~=" and expected:
-                if not consider(idx.byClass.get(expected), _BucketKind.CLASS, expected):
-                    return []
-            elif attrName in INDEXED_BS_ATTRS:
-                if not consider(idx.byBs.get(attrName), _BucketKind.BS, attrName):
-                    return []
-            elif attrName in INDEXED_ATTRS:
-                if not consider(idx.byAttr.get(attrName), _BucketKind.ATTR, attrName):
-                    return []
-    if tag is not None:
-        if not consider(idx.byTag.get(tag), _BucketKind.TAG, tag):
-            return []
-
-    match bestKind:
-        case _BucketKind.NONE:
-            return None
-        case _BucketKind.ALL_ID:
-            return idx.allWithIdOrdered()
-        case _BucketKind.CLASS:
-            return idx.byClassOrdered(bestKey)
-        case _BucketKind.BS:
-            return idx.byBsOrdered(bestKey)
-        case _BucketKind.ATTR:
-            return idx.byAttrOrdered(bestKey)
-        case _BucketKind.TAG:
-            return idx.byTagOrdered(bestKey)
-
-
-def findAll(sel: str, context: t.SpecT | t.ElementT) -> list[t.ElementT]:
-    try:
-        branches = _compileSelector(sel)
-    except Exception as e:
-        die(f"The selector '{sel}' returned an error:\n{e}")
-        return []
-
-    if isinstance(context, Element):
-        root = context
-        idx = None
-    else:
-        root = context.document
-        idx = root.index
-
-    if len(branches) == 1:
-        branch = branches[0]
-        if idx is not None:
-            candidates = _indexedCandidates(idx, branch[-1].simple)
-            if candidates is not None:
-                if len(branch) == 1:
-                    simple = branch[0].simple
-                    return [el for el in candidates if _matchSimple(el, simple)]
-                return [el for el in candidates if _matchComplex(el, branch, root)]
-        return [el for el in root.iterElements() if _matchComplex(el, branch, root)]
-
-    if idx is not None:
-        allIndexed = True
-        matched: dict[Element, None] = {}
-        for branch in branches:
-            candidates = _indexedCandidates(idx, branch[-1].simple)
-            if candidates is None:
-                allIndexed = False
-                break
-            if len(branch) == 1:
-                simple = branch[0].simple
-                for el in candidates:
-                    if _matchSimple(el, simple):
-                        matched[el] = None
-            else:
-                for el in candidates:
-                    if _matchComplex(el, branch, root):
-                        matched[el] = None
-        if allIndexed:
-            return idx.sortInDocumentOrder(matched)
-
-    return [el for el in root.iterElements() if any(_matchComplex(el, b, root) for b in branches)]
-
-
-def find(sel: str, context: t.SpecT | t.ElementT) -> t.ElementT | None:
-    result = findAll(sel, context)
-    if result:
-        return result[0]
-    return None
-
-
-def escapeCSSIdent(val: str) -> str:
-    if len(val) == 0:
-        die("Programming error: can't escape an empty ident.")
-        return ""
-    ident = ""
-    firstCode = ord(val[0])
-    for i, code in enumerate(ord(x) for x in val):
-        if code == 0:
-            die(f"Invalid character: the string '{val}' somehow has a NUL in it.")
-            return ""
-        if (
-            0x1 <= code <= 0x1F
-            or code == 0x7F
-            or (i == 0 and 0x30 <= code <= 0x39)
-            or (i == 1 and 0x30 <= code <= 0x39 and firstCode == 0x2D)
-        ):
-            ident += rf"\{code:x} "
-        elif (
-            code >= 0x80 or code in (0x2D, 0x5F) or 0x30 <= code <= 0x39 or 0x41 <= code <= 0x5A or 0x61 <= code <= 0x7A
-        ):
-            ident += chr(code)
-        else:
-            ident += r"\{}".format(chr(code))
-    return ident
-
-
 _SAFE_URL_FRAG_RE = re.compile(r"^[!$&'()*+,\-./0-9:;=?@A-Z_a-z~]*\Z")
 
 
@@ -733,7 +335,7 @@ def escapeUrlFrag(val: str) -> str:
         return val
     result = ""
     for char in val:
-        if validUrlUnit(char):
+        if _validUrlUnit(char):
             result += char
         else:
             for b in char.encode("utf-8"):
@@ -741,7 +343,7 @@ def escapeUrlFrag(val: str) -> str:
     return result
 
 
-def validUrlUnit(char: str) -> bool:
+def _validUrlUnit(char: str) -> bool:
     c = ord(char)
     if c < 0xA0:
         # ASCII range
@@ -876,7 +478,7 @@ def printNodeTree(node: t.NodeT, maxDepth: int | None = None, depth: int = 0) ->
             content = content[:60] + " [...]"
         return "#text: " + content
     subLines: list[list[str]] = []
-    s = f"{serializeTag(node, includeBs=True, shortenAttrs=True)}"
+    s = f"{_serializeTag(node, includeBs=True, shortenAttrs=True)}"
     if len(s) > 60:
         s = f"<{node._tag} [...]>"
         subLines.append([])
@@ -959,7 +561,7 @@ def firstLinkTextFromElement(el: t.ElementT) -> str | None:
     return texts[0] if len(texts) > 0 else None
 
 
-def serializeTag(el: t.ElementT, includeBs: bool = False, shortenAttrs: bool = False) -> str:
+def _serializeTag(el: t.ElementT, includeBs: bool = False, shortenAttrs: bool = False) -> str:
     # Serialize *just* the opening tag for the element.
     # Use when you want to output the HTML,
     # but it might be a container with a lot of content.
@@ -970,12 +572,6 @@ def serializeTag(el: t.ElementT, includeBs: bool = False, shortenAttrs: bool = F
         tag += f' {n!s}="{escapeAttr(str(v))}"'
     tag += ">"
     return tag
-
-
-def tagName(el: t.ElementT | None) -> str | None:
-    if el is None:
-        return None
-    return el._tag
 
 
 _FOLD_WS_RE = re.compile(r"[\s\xa0]+")
@@ -1038,14 +634,6 @@ def escapeAttr(text: str) -> str:
     return text.replace("&", "&amp;").replace("'", "&apos;").replace('"', "&quot;")
 
 
-def parentElement(el: t.ElementT | None, depth: int = 1) -> t.ElementT | None:
-    for _ in range(depth):
-        if el is None:
-            return None
-        el = el.parent
-    return el
-
-
 def headingLevelOfElement(el: t.ElementT) -> str | None:
     for heading in relevantHeadings(el, levels=[2, 3, 4, 5, 6]):
         if heading.attrs is not None and "data-level" in heading.attrs:
@@ -1058,48 +646,13 @@ def relevantHeadings(startEl: t.ElementT, levels: list[int] | None = None) -> t.
         levels = [1, 2, 3, 4, 5, 6]
     tagNames = ["h" + str(level) for level in levels]
     currentHeadingLevel = float("inf")
-    for el in scopingElements(startEl, tagNames):
+    for el in _scopingElements(startEl, tagNames):
         tagLevel = int(el._tag[1])
         if tagLevel < currentHeadingLevel:
             yield el
             currentHeadingLevel = tagLevel
         if tagLevel == 2:
             return
-
-
-def sectionName(doc: t.SpecT, el: t.ElementT) -> str | None:  # pylint: disable=unused-argument
-    """
-    Return the name of the nearest section to el,
-    or None if that section isn't meant to be referenced.
-    """
-    headingEls = elements.HEADING_ELEMENTS
-    heading: Element | None = None
-    sib = el._prevEl
-    while sib is not None:
-        if sib._tag in headingEls:
-            heading = sib
-            break
-        sib = sib._prevEl
-    if heading is None:
-        cur = el.parent
-        while cur is not None:
-            if cur._tag in headingEls:
-                heading = cur
-                break
-            sib = cur._prevEl
-            while sib is not None:
-                if sib._tag in headingEls:
-                    heading = sib
-                    break
-                sib = sib._prevEl
-            if heading is not None:
-                break
-            cur = cur.parent
-    if heading is None:
-        return "Unnamed section"
-    if heading.classes is not None and "no-ref" in heading.classes:
-        return None
-    return heading.textContent()
 
 
 def collectLinksWithSectionNames(
@@ -1141,7 +694,7 @@ def collectLinksWithSectionNames(
                 nxt = cur._nextEl
                 if nxt is not None:
                     # Save `(nxt, curName)` so headings nested inside `cur` don't leak past `cur`,
-                    # matching `sectionName()`/`scopingElements()` scoping rules.
+                    # matching `_scopingElements()` scoping rules.
                     stack.append((nxt, curName))
                 cur = firstChild
                 continue
@@ -1152,7 +705,7 @@ def collectLinksWithSectionNames(
     return links
 
 
-def scopingElements(startEl: t.ElementT, tags: list[str]) -> t.Generator[t.ElementT, None, None]:
+def _scopingElements(startEl: t.ElementT, tags: list[str]) -> t.Generator[t.ElementT, None, None]:
     # Elements that could form a "scope" for the startEl
     # Ancestors, and preceding siblings of ancestors.
     # Maps to the things that can establish a counter scope.
@@ -1175,16 +728,24 @@ def isElement(node: t.Any) -> t.TypeIs[t.ElementT]:
     return isinstance(node, Element)
 
 
-def isNode(node: t.Any) -> t.TypeIs[t.NodeT]:
-    return isinstance(node, (Element, str))
-
-
 def isNormative(doc: t.SpecT, el: t.ElementT) -> bool:
     # Returns whether the element is "informative" or "normative" with a crude algo.
     # Currently just tests whether the element is in a class=example or class=note block, or not.
     cached = el._normative
     if cached is not None:
         return cached
+    if el.index is None:
+        # Detached elements skip DocumentIndex attach/detach invalidation, so walk without caching.
+        cur: t.ElementT | None = el
+        while cur is not None:
+            elClasses = cur.classes
+            if elClasses:
+                if not elClasses.isdisjoint(doc.informativeClassSet):
+                    return False
+                if "normative" in elClasses:
+                    return True
+            cur = cur.parent
+        return True
     elClasses = el.classes
     if elClasses:
         if not elClasses.isdisjoint(doc.informativeClassSet):
@@ -1210,14 +771,6 @@ def unfixTypography(text: str) -> str:
     return text
 
 
-def emptyText(text: str | None, wsAllowed: bool = True) -> bool:
-    if text is None:
-        return True
-    if not wsAllowed:
-        return text == ""
-    return text.strip() == ""
-
-
 def hashContents(el: t.ElementT) -> str:
     # Hash the contents of an element into an 8-character alphanum string.
     # Generally used for generating probably-unique IDs.
@@ -1229,7 +782,7 @@ def hashContents(el: t.ElementT) -> str:
 def replaceMacrosTextly(text: str, macros: t.Mapping[str, str], context: str) -> str:
     def macroReplacer(match: t.Match) -> str:
         fullText = match.group(0)
-        innerText = match.group(2).lower() or ""
+        innerText = match.group(2)
         optional = match.group(3) == "?"
         if fullText.startswith("\\"):
             return fullText[1:]
@@ -1245,7 +798,7 @@ def replaceMacrosTextly(text: str, macros: t.Mapping[str, str], context: str) ->
         )
         return fullText
 
-    return re.sub(r"(\\|\[)?\[([A-Z\d-]*[A-Z][A-Z\d-]*)(\??)\]", macroReplacer, text)
+    return re.sub(r"(\\|\[)?\[([A-Z0-9-]*[A-Z][A-Z0-9-]*)(\??)\]", macroReplacer, text)
 
 
 def fixupIDs(doc: t.SpecT, els: t.Iterable[t.ElementT]) -> None:
@@ -1289,13 +842,13 @@ class _DupeGroup(t.NamedTuple):
 
 
 class _ElLocation(t.NamedTuple):
-    sortKey: SortableLineNumber
+    sortKey: _SortableLineNumber
     el: Element
     approxLine: str | None
 
 
 class _DupeComplaint(t.NamedTuple):
-    sortKey: SortableLineNumber
+    sortKey: _SortableLineNumber
     message: str
 
 
@@ -1380,7 +933,7 @@ def dedupIDs(doc: t.SpecT) -> None:
         if len(complaintEls) > 1:
             elLocations = sorted(
                 (
-                    _ElLocation(sortableLineNumber(approx := approximateLineNumber(el)), el, approx)
+                    _ElLocation(_sortableLineNumber(approx := approximateLineNumber(el)), el, approx)
                     for el in complaintEls
                 ),
                 key=lambda x: x.sortKey,
@@ -1412,15 +965,15 @@ def approximateLineNumber(el: t.ElementT, setIntermediate: bool = True) -> str |
     return approx
 
 
-class SortableLineNumber(t.NamedTuple):
+class _SortableLineNumber(t.NamedTuple):
     line: int = 0
     col: int = 0
 
 
-_ZERO_LINE_NUMBER = SortableLineNumber()
+_ZERO_LINE_NUMBER = _SortableLineNumber()
 
 
-def sortableLineNumber(approx: str | None) -> SortableLineNumber:
+def _sortableLineNumber(approx: str | None) -> _SortableLineNumber:
     if not approx:
         return _ZERO_LINE_NUMBER
     lineStr, _, colStr = approx.lstrip("~").partition(":")
@@ -1432,7 +985,7 @@ def sortableLineNumber(approx: str | None) -> SortableLineNumber:
         col = int(colStr)
     except ValueError:
         col = 0
-    return SortableLineNumber(line, col)
+    return _SortableLineNumber(line, col)
 
 
 def parseLineNumber(el: t.ElementT) -> int | None:
@@ -1446,6 +999,25 @@ def parseLineNumber(el: t.ElementT) -> int | None:
             return int(attr.partition(":")[0])
         except ValueError:
             return None
+
+
+def contentLineOffset(el: t.ElementT) -> int | None:
+    """
+    Return the 0-based document line offset for 1-based line numbers inside `el`'s content,
+    accounting for `bs-line-number-content-adjustment` (leading blank lines stripped by `dedentElement()`).
+    Returns `None` if `el` has no parseable `bs-line-number`.
+    """
+    lineNum = parseLineNumber(el)
+    if lineNum is None:
+        return None
+    adj = 0
+    adjStr = el.get("bs-line-number-content-adjustment")
+    if adjStr is not None:
+        try:
+            adj = int(adjStr)
+        except ValueError:
+            adj = 0
+    return lineNum + adj - 1
 
 
 _CIRCLED_DIGITS_TABLE = str.maketrans("0123456789", "⓪①②③④⑤⑥⑦⑧⑨")
@@ -1559,6 +1131,19 @@ def collectAutolinks(el: t.ElementT, links: list[t.ElementT] | None = None) -> l
     return links
 
 
+def _hasUnmodifiedIdlPreAncestor(gp: Element, cache: dict[Element, bool]) -> bool:
+    if (cached := cache.get(gp)) is not None:
+        return cached
+    cur: Element | None = gp
+    while cur is not None:
+        if cur.bsNohighlight or (cur.rareBs is not None and "bs-highlight" in cur.rareBs):
+            cache[gp] = False
+            return False
+        cur = cur.parent
+    cache[gp] = True
+    return True
+
+
 def collectSyntaxHighlightables(el: t.ElementT, els: list[t.ElementT] | None = None) -> list[t.ElementT]:
     if els is None:
         els = []
@@ -1572,10 +1157,11 @@ def collectSyntaxHighlightables(el: t.ElementT, els: list[t.ElementT] | None = N
                     if excluded is None or child not in excluded:
                         candidates.append(child)
         if b := idx.byTag.get("code"):
+            idlPreUnmodified: dict[Element, bool] = {}
             for child in b:
                 if excluded is not None and child in excluded:
                     continue
-                # Skip auto-generated <code bs-nohighlight> inside <dfn>/<a> in <pre class="idl">:
+                # Skip auto-generated <code bs-nohighlight> inside <dfn>/<a> in an unmodified <pre class="idl">:
                 # determineHighlightLang always returns None and determineLineNumbers is a no-op.
                 if (
                     child.bsNohighlight
@@ -1585,8 +1171,7 @@ def collectSyntaxHighlightables(el: t.ElementT, els: list[t.ElementT] | None = N
                     and gp._tag in ("pre", "xmp")
                     and gp.classes is not None
                     and "idl" in gp.classes
-                    and not gp.bsNohighlight
-                    and (gp.rareBs is None or "bs-highlight" not in gp.rareBs)
+                    and _hasUnmodifiedIdlPreAncestor(gp, idlPreUnmodified)
                 ):
                     continue
                 candidates.append(child)
@@ -1632,7 +1217,7 @@ def createElement(
 
 if t.TYPE_CHECKING:
 
-    class ElementCreatorFnT(t.Protocol):
+    class _ElementCreatorFnT(t.Protocol):
         def __call__(
             self,
             attrsOrChild: t.Mapping[str, str | None] | t.NodeT | None = None,
@@ -1640,8 +1225,8 @@ if t.TYPE_CHECKING:
         ) -> t.ElementT: ...
 
 
-class ElementCreationHelper:
-    def __getattr__(self, name: str) -> ElementCreatorFnT:
+class _ElementCreationHelper:
+    def __getattr__(self, name: str) -> _ElementCreatorFnT:
         attrName = name
         if name in ("inline", "block"):
             name = "bs-" + name
@@ -1697,4 +1282,4 @@ class ElementCreationHelper:
         return _creater
 
 
-E = ElementCreationHelper()
+E = _ElementCreationHelper()

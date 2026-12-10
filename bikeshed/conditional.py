@@ -32,24 +32,11 @@ if t.TYPE_CHECKING:
 
 
 def processConditionals(doc: t.SpecT, container: t.ElementT | None = None) -> None:
-    if container is None:
-        idx = doc.document.index
-        assert idx is not None
-        candidates: dict[t.ElementT, None] = {}
-        if b := idx.byBs.get("bs-include-if"):
-            candidates.update(b)
-        if b := idx.byBs.get("bs-exclude-if"):
-            candidates.update(b)
-        if b := idx.byTag.get("if-wrapper"):
-            candidates.update(b)
-        els = idx.sortInDocumentOrder(candidates)
-    else:
-        els = [
-            el
-            for el in container.iterElements()
-            if el.tag == "if-wrapper"
-            or (el.rareBs is not None and ("bs-include-if" in el.rareBs or "bs-exclude-if" in el.rareBs))
-        ]
+    els = h.findUnion(
+        doc if container is None else container,
+        tags=("if-wrapper",),
+        bsAttrs=("bs-include-if", "bs-exclude-if"),
+    )
     for el in els:
         if el.tag == "if-wrapper" and not el.hasAnyAttr("bs-include-if", "bs-exclude-if"):
             m.die(
@@ -83,14 +70,9 @@ def processConditionals(doc: t.SpecT, container: t.ElementT | None = None) -> No
 def evalConditions(doc: t.SpecT, el: t.ElementT, conditionString: str) -> t.Generator[bool, None, None]:
     for cond in parseConditions(conditionString, el):
         if cond.type == "status":
-            yield doc.doctype.status.looselyMatch(cond.value)
+            yield doc.doctype.status is not None and doc.doctype.status.looselyMatch(cond.value)
         elif cond.type == "text macro":
-            for k in doc.macros:
-                if k.upper() == cond.value:
-                    yield True
-                    break
-            else:
-                yield False
+            yield cond.value in doc.macros
         elif cond.type == "boilerplate":
             yield h.hasByBsValue(doc, "bs-boilerplate", cond.value)
         else:

@@ -11,9 +11,8 @@ from . import t
 _HEX_OID_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 _REMOTE_SECTION_RE = re.compile(r'^\[remote\s+"([^"]+)"\](?:\s*[#;].*)?$', re.IGNORECASE)
 _GITHUB_URL_PATTERNS = (
-    re.compile(r"^git@github\.([\w.-]+):([\w-]+)/([\w-]+)(?:\.git)?$"),
-    re.compile(r"^https://github\.([\w.-]+)/([\w-]+)/([\w-]+)(?:\.git)?$"),
-    re.compile(r"^https://github\.([\w.-]+)/([\w-]+)/([\w-]+)/?$"),
+    re.compile(r"^git@github\.([\w.-]+):([\w-]+)/([\w.-]+?)(?:\.git)?$"),
+    re.compile(r"^https://github\.([\w.-]+)/([\w-]+)/([\w.-]+?)(?:\.git|/)?$"),
 )
 _KNOWN_URL_SCHEMES = ("https://", "http://", "git@", "ssh://", "git://", "file://", "/", ".")
 
@@ -25,6 +24,38 @@ class GitDirs(t.NamedTuple):
     commonDir: str
 
 
+def _gitDirsIn(directory: str) -> GitDirs | None:
+    """Return `GitDirs(gitDir, commonDir)` if `directory` itself is a Git root or worktree, else `None`."""
+    dotGit = os.path.join(directory, ".git")
+    gitDir: str | None = None
+    if os.path.isdir(dotGit):
+        gitDir = dotGit
+    elif os.path.isfile(dotGit):
+        try:
+            with open(dotGit, encoding="utf-8", errors="replace") as fh:
+                firstLine = fh.readline().strip()
+            if firstLine.startswith("gitdir:"):
+                rawTarget = firstLine[7:].strip()
+                candidate = os.path.normpath(os.path.join(directory, rawTarget))
+                if os.path.isdir(candidate):
+                    gitDir = candidate
+        except OSError:
+            pass
+    if gitDir is None:
+        return None
+    commonDir = gitDir
+    commonDirFile = os.path.join(gitDir, "commondir")
+    if os.path.isfile(commonDirFile):
+        try:
+            with open(commonDirFile, encoding="utf-8", errors="replace") as fh:
+                relCommon = fh.readline().strip()
+            if relCommon:
+                commonDir = os.path.normpath(os.path.join(gitDir, relCommon))
+        except OSError:
+            pass
+    return GitDirs(gitDir, commonDir)
+
+
 def findGitDirs(startDir: str) -> GitDirs | None:
     """
     Walk upward from `startDir` looking for a `.git` directory or gitdir pointer file.
@@ -32,33 +63,9 @@ def findGitDirs(startDir: str) -> GitDirs | None:
     """
     cur = os.path.abspath(startDir)
     while True:
-        dotGit = os.path.join(cur, ".git")
-        gitDir: str | None = None
-        if os.path.isdir(dotGit):
-            gitDir = dotGit
-        elif os.path.isfile(dotGit):
-            try:
-                with open(dotGit, encoding="utf-8", errors="replace") as fh:
-                    firstLine = fh.readline().strip()
-                if firstLine.startswith("gitdir:"):
-                    rawTarget = firstLine[7:].strip()
-                    candidate = os.path.normpath(os.path.join(cur, rawTarget))
-                    if os.path.isdir(candidate):
-                        gitDir = candidate
-            except OSError:
-                pass
-        if gitDir is not None:
-            commonDir = gitDir
-            commonDirFile = os.path.join(gitDir, "commondir")
-            if os.path.isfile(commonDirFile):
-                try:
-                    with open(commonDirFile, encoding="utf-8", errors="replace") as fh:
-                        relCommon = fh.readline().strip()
-                    if relCommon:
-                        commonDir = os.path.normpath(os.path.join(gitDir, relCommon))
-                except OSError:
-                    pass
-            return GitDirs(gitDir, commonDir)
+        dirs = _gitDirsIn(cur)
+        if dirs is not None:
+            return dirs
         parent = os.path.dirname(cur)
         if parent == cur:
             return None
@@ -165,26 +172,31 @@ def getGitHeadRevision(startDir: str, *, dirs: GitDirs | None = None) -> str | N
 
 def getVcsRevision(startDir: str) -> str | None:
     """Return the current Git or Mercurial revision for `startDir`, or `None` if not in a repo."""
-    gitDirs = findGitDirs(startDir)
-    if gitDirs is not None:
-        return getGitHeadRevision(startDir, dirs=gitDirs)
-    if findHgDir(startDir) is not None:
-        import subprocess  # noqa: PLC0415
+    cur = os.path.abspath(startDir)
+    while True:
+        gitDirs = _gitDirsIn(cur)
+        if gitDirs is not None:
+            return getGitHeadRevision(startDir, dirs=gitDirs)
+        if os.path.isdir(os.path.join(cur, ".hg")):
+            import subprocess  # noqa: PLC0415
 
-        try:
-            return (
-                subprocess.check_output(
-                    ["hg", "parent", "--temp={node}"],
-                    stderr=subprocess.DEVNULL,
-                    cwd=startDir,
+            try:
+                return (
+                    subprocess.check_output(
+                        ["hg", "parent", "--temp={node}"],
+                        stderr=subprocess.DEVNULL,
+                        cwd=startDir,
+                    )
+                    .decode(encoding="utf-8")
+                    .strip()
+                    or None
                 )
-                .decode(encoding="utf-8")
-                .strip()
-                or None
-            )
-        except (subprocess.CalledProcessError, OSError):
+            except (subprocess.CalledProcessError, OSError):
+                return None
+        parent = os.path.dirname(cur)
+        if parent == cur:
             return None
-    return None
+        cur = parent
 
 
 def _gitRemotesViaSubprocess(startDir: str) -> dict[str, list[str]] | None:
@@ -258,7 +270,10 @@ def parseGithubRepositoryUrl(url: str) -> GithubRepository | None:
     for pattern in _GITHUB_URL_PATTERNS:
         match = pattern.match(url)
         if match:
-            return GithubRepository(*match.groups())
+            ns, user, repo = match.groups()
+            if repo in (".", ".."):
+                return None
+            return GithubRepository(ns, user, repo)
     return None
 
 
@@ -297,11 +312,16 @@ class Repository(metaclass=abc.ABCMeta):
     type: str = "unknown"
     name: str | None = None
 
+    @abc.abstractmethod
+    def formatIssueUrl(self, id: str | None = None) -> str:
+        raise NotImplementedError
+
 
 class UnknownRepository(Repository):
-    def formatIssueUrl(self) -> str:  # pylint: disable=unused-argument
+    def formatIssueUrl(self, id: str | None = None) -> str:
         # Dunno how to format an arbitrary issue url,
         # so give up and just point to the repo.
+        del id
         return self.url
 
 

@@ -74,17 +74,15 @@ def fixIntraDocumentReferences(doc: t.SpecT) -> None:
         ):
             continue
         matches.append(el)
-    if len(matches) > 1 and doc.document.index is not None:
-        matches = doc.document.index.sortInDocumentOrder(matches)
-    for el in matches:
+    for el in h.sortInDocumentOrder(matches):
         assert el.attrs is not None
         href = el.attrs["href"]
         targetID = parse.unquote(href[1:])
         if el.get("bs-section") is not None and targetID not in headingIDs:
-            m.die(f"Couldn't find target document section {targetID}:\n{h.outerHTML(el)}", el=el)
+            m.die(f"Couldn't find target document section {targetID}.", el=el)
             continue
         if targetID not in ids:
-            m.die(f"Couldn't find target anchor {targetID}:\n{h.outerHTML(el)}", el=el)
+            m.die(f"Couldn't find target anchor {targetID}.", el=el)
             continue
         if el.isEmpty():
             # TODO Allow this to respect "safe" markup (<sup>, etc) in the title
@@ -92,7 +90,7 @@ def fixIntraDocumentReferences(doc: t.SpecT) -> None:
             content = h.findFirstByClass(target, "content")
             if content is None:
                 m.die(
-                    f"Tried to generate text for a section link, but the target isn't a heading:\n{h.outerHTML(el)}",
+                    "Tried to generate text for a section link, but the target isn't a heading.",
                     el=el,
                 )
                 continue
@@ -106,14 +104,14 @@ def fixInterDocumentReferences(doc: t.SpecT) -> None:
     for el in h.findByBs(doc, "bs-spec-section"):
         if el.get("bs-link-spec") is None:
             m.die(
-                f"Spec-section autolink doesn't have a 'spec' attribute:\n{h.outerHTML(el)}",
+                "Spec-section autolink doesn't have a 'spec' attribute.",
                 el=el,
             )
             continue
         spec = el.get("bs-link-spec", "").lower()
         if el.get("bs-spec-section") is None:
             m.die(
-                f"Spec-section autolink doesn't have a 'spec-section' attribute:\n{h.outerHTML(el)}",
+                "Spec-section autolink doesn't have a 'spec-section' attribute.",
                 el=el,
             )
             continue
@@ -129,7 +127,7 @@ def fixInterDocumentReferences(doc: t.SpecT) -> None:
                 fillInterDocumentReferenceFromShepherd(doc, el, vNames[0], section)
                 if len(vNames) > 1:
                     m.die(
-                        f"Section autolink {h.outerHTML(el)} attempts to link to unversioned spec name '{spec}', "
+                        f"Section autolink attempts to link to unversioned spec name '{spec}', "
                         + "but that spec is versioned as {}. ".format(config.englishFromList(f"'{x}'" for x in vNames))
                         + "Please choose a versioned spec name.",
                         el=el,
@@ -141,7 +139,7 @@ def fixInterDocumentReferences(doc: t.SpecT) -> None:
             continue
         # Unknown spec
         m.die(
-            f"Spec-section autolink tried to link to non-existent '{spec}' spec:\n{h.outerHTML(el)}",
+            f"Spec-section autolink tried to link to non-existent '{spec}' spec.",
             el=el,
         )
 
@@ -260,7 +258,7 @@ def determineLinkType(
     if linkType:
         if linkType in config.linkTypes:
             return linkType
-        m.die(f"Unknown link type '{linkType}':\n{h.outerHTML(el)}", el=el)
+        m.die(f"Unknown link type '{linkType}'.", el=el)
         return "unknown-type"
     # 2. Introspect on the text
     if contents is None:
@@ -354,6 +352,44 @@ def classifyLink(
     return linkType, linkText
 
 
+_INVALID_LINK_STATUS = object()
+
+
+def _normalizeLinkStatus(status: str, el: t.ElementT) -> str | object:
+    if status == "ED":
+        return "current"
+    if status == "TR":
+        return "snapshot"
+    if status in config.linkStatuses:
+        return status
+    m.die(f"Unknown link status '{status}'.", el=el)
+    return _INVALID_LINK_STATUS
+
+
+def _markLinkError(el: t.ElementT, errorMsg: str) -> None:
+    el.tag = "u"
+    el.removeAttr("data-link-type")
+    el.addClass("link-error")
+    el.set("title", f"LINK ERROR: {errorMsg}")
+
+
+def _handleFailedAutolink(el: t.ElementT, linkType: str, rareBs: dict[str, str] | None) -> None:
+    if linkType == "maybe":
+        el.tag = "css"
+        if el.attrs is not None and el.attrs.get("data-link-type"):
+            el.removeAttr("data-link-type")
+    elif rareBs is not None and "bs-unwrap-on-link-fail" in rareBs:
+        # Optional link that found nothing: leave the text as if it had never been a link.
+        el.replaceWithContents()
+
+
+def _registerCollidingRefHint(refsJSON: dict[str, refs.Ref], ref: refs.Ref, el: t.ElementT) -> None:
+    subKey = ref.refKey() + "_" + ref.url
+    if subKey not in refsJSON:
+        refsJSON[subKey] = ref
+    el.set("data-refhint-key", ref.refKey())
+
+
 def processAutolinks(doc: t.SpecT) -> None:
     refsJSON = doc.extraJC.addRefHints()
 
@@ -373,7 +409,7 @@ def processAutolinks(doc: t.SpecT) -> None:
     defaultRefStatus = doc.md.defaultRefStatus
     # Populated by `idl.processIDL()` for WebIDL built-in types and matched local manual `<dfn>`s
     # when no ancestor link-override attrs apply; bypasses `classifyLink()` and `doc.refs.getRef()`.
-    preResolvedRefs = doc.preResolvedRefs
+    preResolvedRefs = doc.idlCddl.preResolvedRefs
     for el in autolinks:
         if preResolvedRefs and (preRef := preResolvedRefs.pop(el, None)) is not None:
             linkType = el.attrs.get("data-link-type", "idl") if el.attrs is not None else "idl"
@@ -400,18 +436,14 @@ def processAutolinks(doc: t.SpecT) -> None:
             linkFors = config.splitForValues(el.bsLinkFor)
 
             rareBs = el.rareBs
-            # Status used to use ED/TR, so convert those if they appear,
-            # and verify
-            status = rareBs.get("bs-link-status") if rareBs is not None else None
-            if status == "ED":
-                status = "current"
-            elif status == "TR":
-                status = "snapshot"
-            elif status in config.linkStatuses or status is None:
-                pass
+            rawStatus = rareBs.get("bs-link-status") if rareBs is not None else None
+            if rawStatus is None:
+                status: str | None = None
             else:
-                m.die(f"Unknown link status '{status}' on {h.outerHTML(el)}")
-                continue
+                normStatus = _normalizeLinkStatus(rawStatus, el)
+                if normStatus is _INVALID_LINK_STATUS:
+                    continue
+                status = t.cast(str, normStatus)
 
             # Some links are okay to fail, and so should do so silently.
             okayToFail = rareBs is not None and "bs-okay-to-fail" in rareBs
@@ -430,11 +462,7 @@ def processAutolinks(doc: t.SpecT) -> None:
             )
 
             if isinstance(rawRef, str):
-                # Error message, annotate the link with it and continue.
-                el.tag = "u"
-                el.removeAttr("data-link-type")
-                el.addClass("link-error")
-                el.set("title", f"LINK ERROR: {rawRef}")
+                _markLinkError(el, rawRef)
                 continue
             ref = rawRef
 
@@ -485,22 +513,9 @@ def processAutolinks(doc: t.SpecT) -> None:
             if cachedRef is None:
                 refsJSON[ref.url] = ref
             elif cachedRef is not ref and cachedRef != ref:
-                # whoops, multiple refs with the same URL
-                subKey = ref.refKey() + "_" + ref.url
-                if subKey not in refsJSON:
-                    refsJSON[subKey] = ref
-                el.set("data-refhint-key", ref.refKey())
-            else:
-                # Ref was already stored
-                pass
+                _registerCollidingRefHint(refsJSON, ref, el)
         else:
-            if linkType == "maybe":
-                el.tag = "css"
-                if el.attrs is not None and el.attrs.get("data-link-type"):
-                    el.removeAttr("data-link-type")
-            elif rareBs is not None and "bs-unwrap-on-link-fail" in rareBs:
-                # Optional link that found nothing: leave the text as if it had never been a link.
-                el.replaceWithContents()
+            _handleFailedAutolink(el, linkType, rareBs)
 
     if pendingRefForIds:
         _assignPendingRefForIds(doc, pendingRefForIds)
@@ -549,6 +564,15 @@ def decorateAutolink(
             titleData[ref.url] = titleText
 
 
+def _hasOpaqueAncestor(doc: t.SpecT, el: t.ElementT) -> bool:
+    cur = el.parent
+    while cur is not None:
+        if doc.isOpaqueElement(cur):
+            return True
+        cur = cur.parent
+    return False
+
+
 def removeMultipleLinks(doc: t.SpecT) -> None:
     # If there are multiple autolinks to the same thing in a paragraph,
     # only keep the first.
@@ -559,7 +583,7 @@ def removeMultipleLinks(doc: t.SpecT) -> None:
     for el in h.findByAttr(doc, "data-link-type", ordered=False):
         if el.tag != "a":
             continue
-        if el.hasAncestorTag("pre", "xmp"):
+        if _hasOpaqueAncestor(doc, el):
             # Don't strip out repeated links from opaque elements
             continue
         attrs = el.attrs
@@ -570,11 +594,9 @@ def removeMultipleLinks(doc: t.SpecT) -> None:
             continue
         if (parent := el.parent) is not None:
             paras[parent, attrs.get("href", "")].append(el)
-    idx = doc.document.index
     for links in paras.values():
         if len(links) > 1:
-            orderedLinks = idx.sortInDocumentOrder(links) if idx is not None else links
-            for el in orderedLinks[1:]:
+            for el in h.sortInDocumentOrder(links)[1:]:
                 el.tag = "span"
                 el.removeAttr("href", "data-link-type")
 
@@ -594,20 +616,17 @@ def addSelfLinks(doc: t.SpecT) -> None:
         if foundFirstNumberedSection:
             el.appendChild(makeSelfLink(el))
 
-    idx = doc.document.index
-    assert idx is not None
-    selfLinkCandidates: dict[t.ElementT, None] = {}
-    for cls in (doc.md.issueClass, "example", doc.md.noteClass):
-        if b := idx.byClass.get(cls):
-            for el in b:
-                if el.attrs is not None and "id" in el.attrs:
-                    selfLinkCandidates[el] = None
-    for tag in ("li", "dt"):
-        if b := idx.byTag.get(tag):
-            for el in b:
-                if el.attrs is not None and "id" in el.attrs:
-                    selfLinkCandidates[el] = None
-    for el in idx.sortInDocumentOrder(selfLinkCandidates):
+    selfLinkCandidates = [
+        el
+        for el in h.findUnion(
+            doc,
+            classes=(doc.md.issueClass, "example", doc.md.noteClass),
+            tags=("li", "dt"),
+            ordered=False,
+        )
+        if el.attrs is not None and "id" in el.attrs
+    ]
+    for el in h.sortInDocumentOrder(selfLinkCandidates):
         if el.hasAncestorTag("figure"):
             # Skipping - element is inside a figure and is part of an example.
             continue
@@ -625,7 +644,7 @@ def addSelfLinks(doc: t.SpecT) -> None:
         for el in dfnElements:
             if el.hasAncestorTag("a"):
                 m.warn(
-                    f"Found <a> ancestor, skipping self-link. Swap <dfn>/<a> order?\n  {h.outerHTML(el)}",
+                    "Found <a> ancestor, skipping self-link. Swap <dfn>/<a> order?",
                     el=el,
                 )
                 continue

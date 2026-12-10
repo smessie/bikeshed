@@ -5,65 +5,145 @@ import os
 import re
 from datetime import datetime, timezone
 
+from .. import config, t
 from .. import messages as m
-from .. import t
 
 if t.TYPE_CHECKING:
     ManifestRelPath: t.TypeAlias = str
     ManifestFileHash: t.TypeAlias = str | None
 
-_MANIFEST_HEADER_RE = re.compile(r'^manifest\s+updated=\(date-time\)"([^"]+)"\s+version=(\d+(?:\.\d+)?)\s*\{\s*$')
+# Mirror `config.DATA_FORMAT_VERSION`; bump when changing the datafile schema incompatibly.
+# Every manifest format is guaranteed to carry `version`, so parsers always extract
+# and check it first and bail immediately if a file's version exceeds `maxVersion`.
+CURRENT_VERSION: t.Final[int] = config.DATA_FORMAT_VERSION
+
+
+class UnsupportedManifestVersionError(ValueError):
+    """Raised when a manifest declares a schema version newer than this client supports."""
+
+    def __init__(self, version: int, maxVersion: int) -> None:
+        self.version = version
+        self.maxVersion = maxVersion
+        super().__init__(
+            f"Manifest version {version} is newer than supported version {maxVersion}; please update Bikeshed.",
+        )
+
+
+class ChannelIncompatibleError(Exception):
+    """Raised when a remote data channel is retired or requires a newer Bikeshed release."""
+
+
+_MANIFEST_FIRST_LINE_RE = re.compile(r"^manifest\s+(?P<props>.*?)(?P<brace>\s*\{)?\s*$")
+_MANIFEST_VERSION_RE = re.compile(r"(?:^|\s)version=(\d+(?:\.\d+)?)(?:\s|$)")
+_MANIFEST_UPDATED_RE = re.compile(r'(?:^|\s)updated=\(date-time\)"([^"]+)"(?:\s|$)')
+
+
+def _parseVersion(raw: object) -> int | None:
+    """Parse an integer manifest version (accepting whole-number floats like KDL's `1.0`)."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw) if raw.is_integer() else None
+    if isinstance(raw, str):
+        try:
+            if "." in raw:
+                val = float(raw)
+                return int(val) if val.is_integer() else None
+            return int(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def _warnNewerVersion(version: int, maxVersion: int = CURRENT_VERSION) -> None:
+    m.warn(str(UnsupportedManifestVersionError(version, maxVersion)))
+
+
+class ManifestHeader(t.NamedTuple):
+    dt: datetime
+    version: int = CURRENT_VERSION
+
+    def daysOld(self) -> int:
+        return (dtNow() - self.dt).days
+
+    @staticmethod
+    def fromFile(path: str, *, maxVersion: int = CURRENT_VERSION) -> ManifestHeader | None:
+        """
+        Fast-path parser that reads only the manifest header (`version`/`dt`) without importing KDL.
+        Extracts and checks `version` first, bailing immediately if it exceeds `maxVersion`.
+        """
+        with open(path, encoding="utf-8") as fh:
+            firstLine = fh.readline()
+            firstMatch = _MANIFEST_FIRST_LINE_RE.match(firstLine)
+            if firstMatch:
+                propsText = firstMatch.group("props")
+                verMatch = _MANIFEST_VERSION_RE.search(propsText)
+                if verMatch:
+                    version = _parseVersion(verMatch.group(1))
+                    if version is not None:
+                        if version > maxVersion:
+                            _warnNewerVersion(version, maxVersion)
+                            return None
+                        if firstMatch.group("brace") is not None:
+                            updMatch = _MANIFEST_UPDATED_RE.search(propsText)
+                            if updMatch:
+                                try:
+                                    dt = datetime.fromisoformat(updMatch.group(1))
+                                    if dt.tzinfo is None:
+                                        dt = dt.replace(tzinfo=timezone.utc)
+                                    return ManifestHeader(dt=dt, version=version)
+                                except ValueError:
+                                    pass
+            fh.seek(0)
+            try:
+                full = Manifest.fromString(fh.read(), maxVersion=maxVersion)
+            except UnsupportedManifestVersionError as err:
+                m.warn(str(err))
+                return None
+            if full is None:
+                return None
+            return ManifestHeader(dt=full.dt, version=full.version)
 
 
 @dataclasses.dataclass
 class Manifest:
     dt: datetime = dataclasses.field(default_factory=lambda: dtNow())
     entries: dict[ManifestRelPath, ManifestFileHash] = dataclasses.field(default_factory=dict)
-    # Bump this version manually whenever you update the datafiles
-    version: int = 1
+    version: int = CURRENT_VERSION
+    sunset: str | None = None
 
     @staticmethod
-    def headerFromFile(path: str) -> Manifest | None:
-        """
-        Fast-path parser that reads only the manifest header (`dt`/`version`) without importing KDL.
-        Note: on the fast path the returned `Manifest` is header-only (`entries == {}`); callers
-        that need per-file hashes must use `Manifest.fromString()` or `Manifest.fromPath()`.
-        """
-        with open(path, encoding="utf-8") as fh:
-            firstLine = fh.readline()
-            match = _MANIFEST_HEADER_RE.match(firstLine)
-            if match:
-                try:
-                    dt = datetime.fromisoformat(match.group(1))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    verStr = match.group(2)
-                    # KDL serializes integer versions like `1` or `1.0`; accept whole-number floats too.
-                    if "." in verStr:
-                        verFloat = float(verStr)
-                        if verFloat.is_integer():
-                            return Manifest(dt=dt, version=int(verFloat))
-                    else:
-                        return Manifest(dt=dt, version=int(verStr))
-                except ValueError:
-                    pass
-            fh.seek(0)
-            return Manifest.fromString(fh.read())
-
-    @staticmethod
-    def fromString(text: str) -> Manifest | None:
+    def fromString(text: str, *, maxVersion: int = CURRENT_VERSION) -> Manifest | None:
         import kdl
 
         try:
-            doc = kdl.parse(text)
+            doc = kdl.parse(text, kdl.ParseConfig(version=2))
         except kdl.errors.ParseError:
-            return Manifest.legacyFromString(text)
-        manifest = doc["manifest"]
-        entries = {file.props["path"]: file.props["hash"] for file in manifest.getAll("file")}
-        return Manifest(dt=manifest.props["updated"], version=manifest.props["version"], entries=entries)
+            return Manifest.legacyFromString(text, maxVersion=maxVersion)
+        manifest = doc.get("manifest")
+        if manifest is None:
+            return None
+        version = _parseVersion(manifest.getEntry("version", None))
+        if version is None:
+            m.warn("Manifest is missing a valid version number.")
+            return None
+        if version > maxVersion:
+            raise UnsupportedManifestVersionError(version, maxVersion)
+        rawSunset = manifest.getEntry("sunset", None)
+        sunset = rawSunset if isinstance(rawSunset, str) else None
+        updated = manifest.getEntry("updated", None)
+        if not isinstance(updated, datetime):
+            if sunset is not None:
+                return Manifest(dt=dtZero(), version=version, entries={}, sunset=sunset)
+            m.warn("Manifest is missing a valid updated timestamp.")
+            return None
+        entries = {file("path"): file("hash") for file in manifest.getAll("file")}
+        return Manifest(dt=updated, version=version, entries=entries, sunset=sunset)
 
     @staticmethod
-    def legacyFromString(text: str) -> Manifest | None:
+    def legacyFromString(text: str, *, maxVersion: int = CURRENT_VERSION) -> Manifest | None:
         lines = text.split("\n")
         if len(lines) < 10:
             # Something's definitely borked
@@ -71,15 +151,17 @@ class Manifest:
                 f"Error when parsing manifest: manifest is {len(lines)} long, which is too short to possibly be valid. Please report this!\nEntire manifest:\n{text}",
             )
             return None
-        dt = parseDt(lines[0].strip())
-        if dt is None:
-            return None
         try:
             version = int(lines[1].strip())
             entryLines = lines[2:]
         except ValueError:
             version = 0
             entryLines = lines[1:]
+        if version > maxVersion:
+            raise UnsupportedManifestVersionError(version, maxVersion)
+        dt = parseDt(lines[0].strip())
+        if dt is None:
+            return None
         entries: dict[str, str | None] = {}
         for line in entryLines:
             line = line.strip()
@@ -118,12 +200,15 @@ class Manifest:
     def __str__(self) -> str:
         import kdl
 
+        props: dict[str, t.Any] = {"updated": self.dt, "version": self.version}
+        if self.sunset is not None:
+            props["sunset"] = self.sunset
         doc = kdl.Document(
             nodes=[
                 kdl.Node(
                     "manifest",
                     None,
-                    props={"updated": self.dt, "version": self.version},
+                    props=props,
                 ),
             ],
         )
@@ -139,6 +224,7 @@ class Manifest:
         return (dtNow() - self.dt).days
 
     def save(self, path: str) -> None:
+        os.makedirs(path, exist_ok=True)
         with open(os.path.join(path, "manifest.txt"), "w", encoding="utf-8") as fh:
             fh.write(str(self))
 
@@ -185,7 +271,7 @@ def parseDt(s: str) -> datetime | None:
 def trystrptime(s: str, format: str) -> datetime | None:
     try:
         return datetime.strptime(s, format)
-    except:  # pylint: disable=bare-except
+    except ValueError:
         return None
 
 

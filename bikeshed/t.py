@@ -25,10 +25,12 @@ if TYPE_CHECKING:
         Awaitable,
         BinaryIO,
         Callable,
+        ClassVar,
         Collection,
         Container,
         DefaultDict,
         Deque,
+        Final,
         FrozenSet,
         Generator,
         Iterable,
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
         Mapping,
         MutableMapping,
         MutableSequence,
+        NoReturn,
         Protocol,
         Sequence,
         TextIO,
@@ -79,7 +82,7 @@ if TYPE_CHECKING:
 
     from .biblio import BiblioEntry
     from .config.BoolSet import BoolSet
-    from .metadata import MetadataManager
+    from .metadata import MetadataLayer, MetadataManager
     from .refs import MethodVariant, MethodVariants, Ref, ReferenceManager, RefSource
     from .unset import UnsetT
 

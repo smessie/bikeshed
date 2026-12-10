@@ -5,8 +5,8 @@ import unittest
 
 from bikeshed import config
 from bikeshed import messages as m
-from bikeshed.h.parser.html import _NON_SHORTCUT_ATTRS, ATTR_SHORTCUTS, canonicalizeShortcuts
 from bikeshed.h.parser.indents import IndentChecker, consumeIndentAt, scanLineIndent
+from bikeshed.h.parser.inline import _INLINE_MODE_TABLE, _getInlineMode
 from bikeshed.h.parser.main import initialDocumentParse, parseText, parseTitle, strFromNodes
 from bikeshed.h.parser.metadata import extractMetadata
 from bikeshed.h.parser.nodes import (
@@ -14,13 +14,13 @@ from bikeshed.h.parser.nodes import (
     RawText,
     SafeText,
     StartTag,
-    TagStack,
-    TagStackEntry,
     buildElementFromRawAttrs,
     sortAttrs,
 )
-from bikeshed.h.parser.parser import _INLINE_MODE_TABLE, _getInlineMode, parseInlineNodes
+from bikeshed.h.parser.parser import closeOpenElements, parseInlineNodes
+from bikeshed.h.parser.shortcuts import _NON_SHORTCUT_ATTRS, ATTR_SHORTCUTS, canonicalizeShortcuts
 from bikeshed.h.parser.stream import ParseConfig, Stream
+from bikeshed.h.parser.tagstack import TagStack, TagStackEntry
 from bikeshed.h.parser.treebuilder import buildDocument
 
 
@@ -239,17 +239,40 @@ Shortname: real-spec
         self.assertTrue(any("tabs after spaces" in msg for _, msg in checker.issues))
         self.assertTrue(any("starts with tabs" in msg for _, msg in checker.issues))
 
-        # Opaque elements are skipped by checkNodes
-        checker2 = IndentChecker(indentChar=" ", opaqueTags=frozenset({"pre"}))
+        # Opaque elements (both tag-based and `bs-opaque` attribute) are skipped by checkNodes;
+        # DEFAULT_OPAQUE_ELEMENTS are automatically included even when custom opaqueTags are passed.
+        checker2 = IndentChecker(indentChar=" ", opaqueTags=frozenset({"my-opaque"}))
+        opaqueDiv = StartTag(tag="div")
+        opaqueDiv.setAttr("bs-opaque", "")
+        opaqueP = StartTag(tag="p")
+        opaqueP.setAttr("bs-opaque", "")
         checker2.checkNodes(
             [
                 StartTag(tag="pre"),
                 RawText(text="\tignored inside pre\n"),
                 EndTag(tag="pre"),
-                RawText(text="\n\tflagged outside pre"),
+                StartTag(tag="my-opaque"),
+                RawText(text="\tignored inside custom opaque\n"),
+                EndTag(tag="my-opaque"),
+                RawText(text="\n\tflagged outside pre\n"),
+                opaqueDiv,
+                RawText(text="\n\tignored inside bs-opaque\n"),
+                StartTag(tag="div"),
+                RawText(text="\n\tignored inside nested same-tag div\n"),
+                EndTag(tag="div"),
+                RawText(text="\n\tstill ignored inside outer bs-opaque\n"),
+                StartTag(tag="p"),
+                RawText(text="\n\tignored inside unclosed p\n"),
+                EndTag(tag="div"),
+                RawText(text="\n\tflagged after bs-opaque closes\n"),
+                opaqueP,
+                RawText(text="\n\tignored inside bs-opaque p\n"),
+                StartTag(tag="div"),
+                RawText(text="\n\tflagged after div auto-closes bs-opaque p\n"),
+                EndTag(tag="div"),
             ],
         )
-        self.assertEqual(len(checker2.issues), 1)
+        self.assertEqual(len(checker2.issues), 3)
 
 
 class TestInlineAndBlockParsing(unittest.TestCase):
@@ -264,7 +287,7 @@ class TestInlineAndBlockParsing(unittest.TestCase):
             markup=True,
             markdownInline=True,
             markdownEscapes=True,
-            macros={"spec": "MySpec"},
+            macros={"SPEC": "MySpec"},
         )
         rendered = parseText(
             "See [=concept=], {{Foo}}, 'display', ''flex'', <<length>>, [[HTML]], [:Accept:], <{div}>, |x|, `code`, [SPEC].",
@@ -460,6 +483,66 @@ class TestInlineAndBlockParsing(unittest.TestCase):
         self.assertEqual(links[1].classes, {"property", "extra"})
         self.assertEqual(links[2].classes, {"extra"})
         self.assertEqual(links[2].get("data-x"), "1")
+
+    def test_closeOpenElements_stopper_scope(self) -> None:
+        # Stopper <p> with nothing above it must not be popped or reported as unclosed.
+        s1 = Stream("<section><p>", config=ParseConfig())
+        outer = StartTag(s=s1, start=0, end=9, tag="section")
+        stopperP = StartTag(s=s1, start=9, end=12, tag="p")
+        s1.openEls.pushEntry(TagStackEntry(outer, s1.openEls.opaqueTags))
+        s1.openEls.pushEntry(TagStackEntry(stopperP, s1.openEls.opaqueTags))
+        buf1 = io.StringIO()
+        with m.newMessageState(fh=buf1, printMode="plain", dieOn="nothing"):
+            endNodes1 = closeOpenElements(s1, context=stopperP)
+        self.assertEqual(endNodes1, [])
+        self.assertEqual(buf1.getvalue(), "")
+        self.assertEqual([e.startTag for e in s1.openEls.tags], [outer, stopperP])
+
+        # Trailing <p> above stopper is closed silently without touching stopper or below.
+        s2 = Stream("<section><div><p>", config=ParseConfig())
+        outer2 = StartTag(s=s2, start=0, end=9, tag="section")
+        stopperDiv = StartTag(s=s2, start=9, end=14, tag="div")
+        innerP = StartTag(s=s2, start=14, end=17, tag="p")
+        for st in (outer2, stopperDiv, innerP):
+            s2.openEls.pushEntry(TagStackEntry(st, s2.openEls.opaqueTags))
+        buf2 = io.StringIO()
+        with m.newMessageState(fh=buf2, printMode="plain", dieOn="nothing"):
+            endNodes2 = closeOpenElements(s2, context=stopperDiv)
+        self.assertEqual([n.tag for n in endNodes2], ["p"])
+        self.assertEqual(buf2.getvalue(), "")
+        self.assertEqual([e.startTag for e in s2.openEls.tags], [outer2, stopperDiv])
+
+        # Single unclosed element above stopper reports only that element.
+        s3 = Stream("<section><div><span>", config=ParseConfig())
+        outer3 = StartTag(s=s3, start=0, end=9, tag="section")
+        stopper3 = StartTag(s=s3, start=9, end=14, tag="div")
+        span3 = StartTag(s=s3, start=14, end=20, tag="span")
+        for st in (outer3, stopper3, span3):
+            s3.openEls.pushEntry(TagStackEntry(st, s3.openEls.opaqueTags))
+        buf3 = io.StringIO()
+        with m.newMessageState(fh=buf3, printMode="plain", dieOn="nothing"):
+            endNodes3 = closeOpenElements(s3, context=stopper3)
+        self.assertEqual([n.tag for n in endNodes3], ["span"])
+        self.assertIn("<span> element was still open at the end of the <div> (at 1:10)", buf3.getvalue())
+        self.assertNotIn("<section>", buf3.getvalue())
+        self.assertEqual([e.startTag for e in s3.openEls.tags], [outer3, stopper3])
+
+        # Multiple unclosed elements above stopper report only those above stopper.
+        s4 = Stream("<section><div><b><i>", config=ParseConfig())
+        outer4 = StartTag(s=s4, start=0, end=9, tag="section")
+        stopper4 = StartTag(s=s4, start=9, end=14, tag="div")
+        b4 = StartTag(s=s4, start=14, end=17, tag="b")
+        i4 = StartTag(s=s4, start=17, end=20, tag="i")
+        for st in (outer4, stopper4, b4, i4):
+            s4.openEls.pushEntry(TagStackEntry(st, s4.openEls.opaqueTags))
+        buf4 = io.StringIO()
+        with m.newMessageState(fh=buf4, printMode="plain", dieOn="nothing"):
+            endNodes4 = closeOpenElements(s4, context=stopper4)
+        self.assertEqual([n.tag for n in endNodes4], ["i", "b"])
+        self.assertIn("2 elements were still open at the end of the <div> (at 1:10)", buf4.getvalue())
+        self.assertIn("Open tags: <b> at 1:15, <i> at 1:18", buf4.getvalue())
+        self.assertNotIn("<section>", buf4.getvalue())
+        self.assertEqual([e.startTag for e in s4.openEls.tags], [outer4, stopper4])
 
 
 if __name__ == "__main__":

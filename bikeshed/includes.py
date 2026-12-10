@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import re
+import tarfile
 
 from . import datablocks, h, t
 from . import messages as m
@@ -42,7 +43,7 @@ def _readIncludedSource(el: t.ElementT, doc: t.SpecT, blockKind: str) -> _Includ
         m.die(f"Couldn't find {blockKind} file '{path}'.", el=el)
         el.remove()
         return None
-    except Exception as err:
+    except (OSError, UnicodeDecodeError, tarfile.TarError) as err:
         m.die(f"Couldn't find {blockKind} file '{path}'. Error was:\n{err}", el=el)
         el.remove()
         return None
@@ -77,7 +78,7 @@ def handleBikeshedInclude(el: t.ElementT, doc: t.SpecT) -> None:
         if macroLine is None:
             break
         k, _, v = macroLine.partition(" ")
-        macros[k.lower()] = v
+        macros[k.upper()] = v
     included = _readIncludedSource(el, doc, "include")
     if included is None:
         return
@@ -106,7 +107,10 @@ def handleBikeshedInclude(el: t.ElementT, doc: t.SpecT) -> None:
         doc,
         context=f"file '{path}' (included by a block on {h.approximateLineNumber(el)})",
     )
-    parseConfig.macros = {**parseConfig.macros, **macros}
+    if macros:
+        parseConfig.macros = {**parseConfig.macros, **macros}
+        if parseConfig.nodeMacros:
+            parseConfig.nodeMacros = {k: v for k, v in parseConfig.nodeMacros.items() if k not in macros}
     nodes = h.nodesFromHtml(content, parseConfig, context=el, blockMarkdown=True)
     subtree = h.buildFragment(nodes)
     datablocks.transformDataBlocks(doc, subtree)
@@ -123,7 +127,7 @@ def handleCodeInclude(el: t.ElementT, doc: t.SpecT) -> None:
         return
     lines = included.inputContent.lines
     if codeShow := el.get("bs-code-show"):
-        showLines = parseRangeString(codeShow)
+        showLines = parseRangeString(codeShow, el=el)
         if len(showLines) == 0:
             pass
         elif len(showLines) >= 2:
@@ -154,12 +158,12 @@ def handleRawInclude(el: t.ElementT, doc: t.SpecT) -> None:
     el.replaceWith(*subtree)
 
 
-def parseRangeString(rangeStr: str) -> list[LineRange]:
+def parseRangeString(rangeStr: str, el: t.ElementT | None = None) -> list[LineRange]:
     rangeStr = re.sub(r"\s*", "", rangeStr)
-    return [_f for _f in (parseSingleRange(x) for x in rangeStr.split(",")) if _f is not None]
+    return [_f for _f in (parseSingleRange(x, el=el) for x in rangeStr.split(",")) if _f is not None]
 
 
-def parseSingleRange(item: str) -> LineRange | None:
+def parseSingleRange(item: str, el: t.ElementT | None = None) -> LineRange | None:
     if "-" in item:
         # Range, format of DDD-DDD
         low: int | None
@@ -171,7 +175,7 @@ def parseSingleRange(item: str) -> LineRange | None:
             try:
                 low = int(lowStr)
             except ValueError:
-                m.die(f"Error parsing include-code 'show' range '{item}' - must be `int-int`.")
+                m.die(f"Error parsing include-code 'show' range '{item}' - must be `int-int`.", el=el)
                 return None
         if highStr == "*":
             high = None
@@ -179,10 +183,10 @@ def parseSingleRange(item: str) -> LineRange | None:
             try:
                 high = int(highStr)
             except ValueError:
-                m.die(f"Error parsing include-code 'show' range '{item}' - must be `int-int`.")
+                m.die(f"Error parsing include-code 'show' range '{item}' - must be `int-int`.", el=el)
                 return None
         if low is not None and high is not None and low >= high:
-            m.die(f"include-code 'show' ranges must be well-formed lo-hi - got '{item}'.")
+            m.die(f"include-code 'show' ranges must be well-formed lo-hi - got '{item}'.", el=el)
             return None
         return LineRange(low, high)
     if item == "*":
@@ -191,5 +195,5 @@ def parseSingleRange(item: str) -> LineRange | None:
         val = int(item)
         return LineRange(val, val)
     except ValueError:
-        m.die(f"Error parsing include-code 'show' value '{item}' - must be an int or *.")
+        m.die(f"Error parsing include-code 'show' value '{item}' - must be an int or *.", el=el)
         return None

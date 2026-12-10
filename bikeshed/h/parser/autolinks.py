@@ -22,12 +22,12 @@ if t.TYPE_CHECKING:
 BRACKET_AUTOLINK_CHARS = "=$:[]^"
 
 # Leading `:?` handles HTTP/2 pseudo-headers like `[: :authority :]` / `[::authority:]`.
-AUTOLINK_HEADER_RE = re.compile(r":?.*?(?=\||:])", flags=re.DOTALL)
+AUTOLINK_HEADER_RE = re.compile(r"(:?[^|:]*)[|:]")
 SHORTHAND_VARIABLE_RE = re.compile(r"\|(\w(?:[\w\s-]*\w)?)\|")
 
 _LINK_HTML_ESCAPE_RE = re.compile(r"&[\w\d#]+;")
 
-AUTOLINK_BIBLIO_RE = re.compile(r"(!?)([\w.+-]+)((?:\s+\w+)*)(?=\||\]\])")
+AUTOLINK_BIBLIO_RE = re.compile(r"(!?)([\w.+-]+)((?:\s+\w+)*)")
 AUTOLINK_SECTION_RE = re.compile(
     r"""
     ([\w.+-]+)?                           # optional spec name
@@ -35,7 +35,6 @@ AUTOLINK_SECTION_RE = re.compile(
         ((?:\/[\w.+-]*)?(?:\#[\w.+-]+)) | # /page#heading
         (\/[\w.+-]+)                      # /page only
     )
-    (?=\||\]\])
     """,
     re.X,
 )
@@ -73,14 +72,15 @@ def _parseLinkTarget(
             )
             return None
     else:
-        match, innerEnd, _ = s.searchRe(innerStart, infoRe)
-        if match is None or match[0].count("\n") > 1:
+        match = infoRe.match(s.chars, innerStart)
+        innerText = "" if match is None else match.group(1)
+        if match is None or innerText.count("\n") > 1:
             m.die(
                 f"{startSigil}...{endSigil} autolink was opened, but couldn't find {endSigil} or | on the same or next line. Either close your autolink, or escape the initial {startSigil[0]} as &bs{startSigil[0]};",
                 lineNum=s.loc(start),
             )
             return None
-        innerText = match[0]
+        innerEnd = match.end(1)
 
     if s.config.macrosInAutolinks and "[" in innerText:
         lt = replaceMacrosInText(
@@ -191,7 +191,6 @@ def _finishAutolink(
     startTag: StartTag,
     visibleText: str,
     generateResults: ResultGeneratorFn,
-    rawVisibleText: bool = False,
     wrapCode: StartTag | None = None,
     wrapTicks: bool = False,
 ) -> OkT[list[ParserNode]]:
@@ -216,7 +215,7 @@ def _finishAutolink(
     if nodes is None:
         middleText: ParserNode = (
             RawText.fromParts(s, innerStart, innerEnd, visibleText)
-            if rawVisibleText or ("<" not in visibleText and "&" not in visibleText)
+            if "<" not in visibleText and "&" not in visibleText
             else SafeText(s=s, start=innerStart, end=innerEnd, text=visibleText)
         )
         endTag = EndTag.fromParts(s, innerEnd, nodeEnd, startTag.tag, startTag)
@@ -246,7 +245,6 @@ def _parseSimpleAutolink(
     allowedType: str,
     generateResults: ResultGeneratorFn,
     infoRe: t.Pattern | None = None,
-    startTagEndOffset: int = 1,
     wrapCode: bool = False,
     wrapTicks: bool = False,
 ) -> ResultT[list[ParserNode]]:
@@ -267,13 +265,15 @@ def _parseSimpleAutolink(
             lineNum=s.loc(start),
         )
 
-    el = Element.newEmpty("a")
-    el.attrs = {"data-link-type": allowedType}
-    el.bsLt = lt
-    el.bsAutolinkSyntax = startSigil + innerText + endSigil
-    if linkFor is not None:
-        el.bsLinkFor = linkFor
-    startTag = StartTag.fromElement(el, s, start, start + startTagEndOffset)
+    startTag = _buildAutolinkStartTag(
+        s,
+        start,
+        innerStart,
+        linkType=allowedType,
+        lt=lt,
+        linkFor=linkFor,
+        autolinkSyntax=startSigil + innerText + endSigil,
+    )
     codeTag = StartTag.fromElement(Element.newEmpty("code"), s, start, start) if wrapCode else None
     return _finishAutolink(
         s,
@@ -336,7 +336,6 @@ def parseAutolinkHeader(
         infoRe=AUTOLINK_HEADER_RE,
         allowedType="http-header",
         generateResults=generateResults,
-        startTagEndOffset=2,
         wrapCode=True,
         wrapTicks=True,
     )
@@ -381,17 +380,19 @@ def parseAutolinkIdl(
     else:
         visibleText = lt
 
-    el = Element.newEmpty("a")
-    el.attrs = {"data-link-type": linkType}
-    el.bsLt = lt
-    el.bsAutolinkSyntax = "{{" + innerText + "}}"
-    if linkFor is not None:
-        el.bsLinkFor = linkFor
-    startTag = StartTag.fromElement(el, s, start, start + 1)
+    startTag = _buildAutolinkStartTag(
+        s,
+        start,
+        innerStart,
+        linkType=linkType,
+        lt=lt,
+        linkFor=linkFor,
+        autolinkSyntax="{{" + innerText + "}}",
+    )
     codeEl = Element.newEmpty("code")
     codeEl.classes = {"idl"}
     codeEl.bsNohighlight = True
-    startCode = StartTag.fromElement(codeEl, s, start + 1, start + 1)
+    startCode = StartTag.fromElement(codeEl, s, start, start)
     return _finishAutolink(
         s,
         innerStart,
@@ -432,7 +433,7 @@ def parseAutolinkCddl(
     startTag = _buildAutolinkStartTag(
         s,
         start,
-        start + 1,
+        innerStart,
         linkType=linkType,
         lt=lt,
         linkFor=linkFor,
@@ -441,7 +442,7 @@ def parseAutolinkCddl(
     codeEl = Element.newEmpty("code")
     codeEl.classes = {"cddl"}
     codeEl.bsNohighlight = True
-    startCode = StartTag.fromElement(codeEl, s, start + 1, start + 1)
+    startCode = StartTag.fromElement(codeEl, s, start, start)
     return _finishAutolink(
         s,
         innerStart,
@@ -488,7 +489,7 @@ def parseAutolinkElement(
     startTag = _buildAutolinkStartTag(
         s,
         start,
-        start + 2,
+        innerStart,
         linkType=linkType,
         lt=lt,
         linkFor=linkFor,
@@ -569,15 +570,13 @@ def parseAutolinkBiblioSection(
         startTag=startTag,
         visibleText=visibleText,
         generateResults=generateResults,
-        # `visibleText` uses `&#91;SPEC]` so `[SPEC]` won't look like a `[MACRO]` if serialized and re-scanned.
-        rawVisibleText=True,
     )
 
 
 def parseBiblioInner(s: Stream, innerStart: int) -> ResultT[_BiblioSectionTarget]:
     """Parse the body of a `[[!SPEC modifiers]]` bibliography autolink, returning `_BiblioSectionTarget(startTag, visibleText)`."""
     match, innerEnd, _ = s.matchRe(innerStart, AUTOLINK_BIBLIO_RE)
-    if not match:
+    if not match or not (s.chars.startswith("|", innerEnd) or s.chars.startswith("]]", innerEnd)):
         return Err(innerStart)
 
     nodeStart = innerStart - 2
@@ -592,7 +591,7 @@ def parseBiblioInner(s: Stream, innerStart: int) -> ResultT[_BiblioSectionTarget
 
     def _failResult() -> OkT[_BiblioSectionTarget]:
         failureStart = StartTag.fromElement(Element.newEmpty("span"), s, nodeStart, innerStart)
-        return Ok(_BiblioSectionTarget(failureStart, f"&#91;{lt}]"), innerEnd)
+        return Ok(_BiblioSectionTarget(failureStart, f"[{lt}]"), innerEnd)
 
     if modifierSequence != "":
         for modifier in modifierSequence.split():
@@ -629,9 +628,8 @@ def parseBiblioInner(s: Stream, innerStart: int) -> ResultT[_BiblioSectionTarget
 
     el.rareBs = rareBs
     startTag = StartTag.fromElement(el, s, nodeStart, innerStart)
-    # Encode `[` as `&#91;` so serialized `[SPEC]` text doesn't look like a `[MACRO]` if re-parsed.
     return Ok(
-        _BiblioSectionTarget(startTag, f"&#91;{lt}]"),
+        _BiblioSectionTarget(startTag, f"[{lt}]"),
         innerEnd,
     )
 
@@ -640,7 +638,7 @@ def parseSectionInner(s: Stream, innerStart: int) -> ResultT[_BiblioSectionTarge
     """Parse the body of a local (`[[#sec]]`) or foreign (`[[SPEC/page#sec]]`) section autolink."""
     nodeStart = innerStart - 2
     match, innerEnd, _ = s.matchRe(innerStart, AUTOLINK_SECTION_RE)
-    if not match:
+    if not match or not (s.chars.startswith("|", innerEnd) or s.chars.startswith("]]", innerEnd)):
         return Err(innerStart)
 
     spec, section, justPage = match.groups()

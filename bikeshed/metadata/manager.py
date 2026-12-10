@@ -3,13 +3,97 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 
 from .. import config, h, repository, t
 from .. import messages as m
-from ..translate import _t
+from ..translate import _t, _tMark
+from ..unset import UNSET
 from . import keys, parsers
+
+
+class MetadataLayer:
+    """Sparse parsed metadata entries and layer-level resets from a single input source."""
+
+    def __init__(self) -> None:
+        self.hasMetadata: bool = False
+        # All raw metadata strings ever passed to .addData(), keyed by display name.
+        self.allData: t.DefaultDict[str, list[str]] = defaultdict(list)
+        # Parsed values keyed by canonical MetadataManager attribute name.
+        self.values: dict[str, t.Any] = {}
+        # Canonical attribute names cleared to their bare empty state before applying `values`.
+        self.resets: set[str] = set()
+        # Custom `!`-prefixed metadata values (stored without the leading `!`).
+        self.otherMetadata: dict[str, list[str]] = {}
+        self.otherResets: set[str] = set()
+
+    def addData(self, key: str, val: str, lineNum: str | int | None = None) -> MetadataLayer:
+        key = key.strip()
+        val = val.strip()
+
+        if key.startswith("!"):
+            self.allData[key].append(val)
+            self.otherMetadata.setdefault(key[1:], []).append(val)
+            return self
+
+        normKey = key.lower()
+        if normKey == "reset metadata":
+            self.allData["Reset Metadata"].append(val)
+            self._addReset(val, lineNum=lineNum)
+            return self
+
+        md = keys.KNOWN_KEYS.get(normKey)
+        if md is None:
+            m.die(f'Unknown metadata key "{key}". Prefix custom keys with "!".', lineNum=lineNum)
+            return self
+
+        try:
+            parsedVal = md.parse(md.humanName, val, lineNum=lineNum)
+        except (ValueError, TypeError, KeyError, IndexError, OSError) as e:
+            m.die(f"Error while parsing '{md.humanName}' metadata value:\n  {val}\n{e}")
+            return self
+
+        self.allData[md.humanName].append(val)
+        if parsedVal is UNSET:
+            return self
+        self.addParsedData(normKey, parsedVal)
+        return self
+
+    def _addReset(self, val: str, lineNum: str | int | None = None) -> None:
+        entries = [piece.strip() for piece in val.split(",") if piece.strip()]
+        if not entries:
+            m.die("Reset Metadata requires at least one metadata key name.", lineNum=lineNum)
+            return
+        for entry in entries:
+            if entry.startswith("!"):
+                customKey = entry[1:]
+                if not customKey:
+                    m.die('Empty custom metadata key "!" in Reset Metadata.', lineNum=lineNum)
+                    continue
+                self.otherResets.add(customKey)
+                continue
+            normEntry = entry.lower()
+            if normEntry == "reset metadata":
+                m.die("'Reset Metadata' cannot reset itself.", lineNum=lineNum)
+                continue
+            target = keys.KNOWN_KEYS.get(normEntry)
+            if target is None:
+                m.die(
+                    f'Unknown metadata key "{entry}" in Reset Metadata. Prefix custom keys with "!".',
+                    lineNum=lineNum,
+                )
+                continue
+            self.resets.add(target.attrName)
+
+    def addParsedData(self, key: str, val: t.Any) -> MetadataLayer:
+        normKey = key.strip().lower()
+        md = keys.KNOWN_KEYS[normKey]
+        if md.attrName in self.values:
+            self.values[md.attrName] = md.merge.combine(self.values[md.attrName], val)
+        else:
+            self.values[md.attrName] = md.merge.copy(val)
+        return self
 
 
 class MetadataManager:
@@ -27,9 +111,6 @@ class MetadataManager:
 
     def __init__(self) -> None:
         self.hasMetadata: bool = False
-
-        # All metadata ever passed to .addData()
-        self.allData: t.DefaultDict[str, list[str]] = defaultdict(list)
 
         # required metadata
         self.abstract: list[str] = []
@@ -50,7 +131,7 @@ class MetadataManager:
         self.canonicalURL: str | None = None
         self.cgMaturity: str | None = None
         self.cgTransferredTo: str | None = None
-        self.complainAbout: config.BoolSet = config.BoolSet(["mixed-indents"])
+        self.complainAbout: config.BoolSet = config.BoolSet(default=False)
         self.customTextMacros: list[tuple[str, str]] = []
         self.customWarningText: list[str] = []
         self.customWarningTitle: str | None = None
@@ -62,8 +143,8 @@ class MetadataManager:
         self.defaultRefStatus: str | None = None
         self.dieOn: str | None = None
         self.dieWhen: str | None = None
-        self.editors: list[dict[str, str | None]] = []
-        self.editorTerm: dict[str, str] = {"singular": _t("Editor"), "plural": _t("Editors")}
+        self.editors: list[parsers.Editor] = []
+        self.editorTerm: parsers.EditorTerm = parsers.EditorTerm(singular=_tMark("Editor"), plural=_tMark("Editors"))
         self.expires: date | None = None
         self.externalInfotrees: config.BoolSet = config.BoolSet(default=False)
         self.favicon: str | None = None
@@ -82,11 +163,10 @@ class MetadataManager:
         self.inferCSSDfns: bool = False
         self.informativeClasses: list[str] = []
         self.inlineGithubIssues: bool = False
-        self.inlineTagCommands: dict[str, str] = {}
         self.issueClass: str = "issue"
         self.issues: list[tuple[str, str]] = []
         self.issueTrackerTemplate: str | None = None
-        self.legacyHighlights: list[str] = ["webidl"]
+        self.language: str | None = None
         self.lineNumbers: bool = False
         self.linkCheckerTimeout: parsers.LinkCheckerTimeout = parsers.LinkCheckerTimeout()
         self.linkDefaults: t.LinkDefaultsT = defaultdict(list)
@@ -94,21 +174,8 @@ class MetadataManager:
         self.logo: str | None = None
         self.mailingList: str | None = None
         self.mailingListArchives: str | None = None
-        self.markupShorthands: config.BoolSet = config.BoolSet(
-            [
-                "css",
-                "dfn",
-                "biblio",
-                "markdown-block",
-                "markup",
-                "http",
-                "idl",
-                "cddl",
-                "algorithm",
-                "repository-links",
-            ],
-        )
-        self.maxToCDepth: int | float | None = float("inf")
+        self.markupShorthands: config.BoolSet = config.BoolSet(default=False)
+        self.maxToCDepth: int | None = None
         self.metadataInclude: config.BoolSet = config.BoolSet(default=True)
         self.metadataOrder: list[str] = ["*", "!*"]
         self.noAbstract: bool = False
@@ -116,8 +183,9 @@ class MetadataManager:
         self.noteClass: str = "note"
         self.opaqueElements: list[str] = []
         self.prepTR: bool = False
-        self.previousEditors: list[dict[str, str | None]] = []
-        self.previousVersions: list[dict[str, str]] = []
+        self.previousEditors: list[parsers.Editor] = []
+        self.previousVersions: list[parsers.PreviousVersion] = []
+        self.publishFiles: list[tuple[str, str]] = []
         self.rawGroup: str | None = None
         self.rawOrg: str | None = None
         self.rawStatus: str | None = None
@@ -130,14 +198,14 @@ class MetadataManager:
         self.title: str | None = None
         self.toggleDiffs: bool = False
         self.TR: str | None = None
-        self.trackingVectorAltText: str = _t("(This is a tracking vector.)")
+        self.trackingVectorAltText: str = _tMark("(This is a tracking vector.)")
         self.trackingVectorClass: str = "tracking-vector"
         self.trackingVectorImage: str | None = None
         self.trackingVectorImageHeight: str = "64"
         self.trackingVectorImageWidth: str = "46"
-        self.trackingVectorTitle: str = _t("There is a tracking vector here.")
+        self.trackingVectorTitle: str = _tMark("There is a tracking vector here.")
         self.translateIDs: dict[str, str] = {}
-        self.translations: list[dict[str, str]] = []
+        self.translations: list[parsers.Translation] = []
         self.useDfnPanels: bool = True
         self.useIAutolinks: bool = False
         self.versionHistory: list[str] = []
@@ -148,50 +216,15 @@ class MetadataManager:
         self.wptPathPrefix: str | None = None
         self.imgAutoSize: bool = True
 
-        self.otherMetadata: OrderedDict[str, list[t.NodeT]] = OrderedDict()
+        self.otherMetadata: dict[str, list[t.NodeT]] = {}
 
-        self.manuallySetKeys: set[str] = set()
-
-    def addData(self, key: str, val: str, lineNum: str | int | None = None) -> MetadataManager:
-        key = key.strip()
-        val = val.strip()
-
-        if key.startswith("!"):
-            self.allData[key].append(val)
-            key = key[1:]
-            self.otherMetadata.setdefault(key, []).append(val)
-            return self
-
-        if key not in ("ED", "TR", "URL"):
-            key = key.title()
-
-        if key not in keys.KNOWN_KEYS:
-            m.die(f'Unknown metadata key "{key}". Prefix custom keys with "!".', lineNum=lineNum)
-            return self
-
-        md = keys.KNOWN_KEYS[key]
-        try:
-            parsedVal = md.parse(key, val, lineNum=lineNum)
-        except Exception as e:
-            m.die(f"Error while parsing '{key}' metadata value:\n  {val}\n{e}")
-            return self
-
-        self.allData[key].append(val)
-        self.addParsedData(key, parsedVal)
-        return self
-
-    def addParsedData(self, key: str, val: t.Any) -> MetadataManager:
-        md = keys.KNOWN_KEYS[key]
-        result = md.join(getattr(self, md.attrName), val)
-        setattr(self, md.attrName, result)
-        self.manuallySetKeys.add(key)
-        return self
+        self.explicitAttrs: set[str] = set()
 
     def computeImplicitMetadata(self, doc: t.SpecT) -> None:
         # Do some "computed metadata", based on the value of other metadata.
         # Only call this when you're sure all metadata sources are parsed.
 
-        if doc.doctype.group.name == "BYOS":
+        if doc.doctype.group and doc.doctype.group.name == "BYOS":
             self.boilerplate.default = False
         if not self.repository and doc:
             self.repository = getSpecRepository(doc)
@@ -202,7 +235,11 @@ class MetadataManager:
         ):
             self.issues.append(("GitHub", self.repository.formatIssueUrl()))
 
-        if doc.doctype.status.name in ("CG-LIVING", "CG-SNAPSHOT") and "Metadata Order" not in self.manuallySetKeys:
+        if (
+            doc.doctype.status
+            and doc.doctype.status.name in ("CG-LIVING", "CG-SNAPSHOT")
+            and "metadataOrder" not in self.explicitAttrs
+        ):
             # The redesign's header box names only the people. Everything else
             # bikeshed would list there -- this version, issue tracking -- is
             # either elsewhere in the box or not part of it at all.
@@ -220,14 +257,14 @@ class MetadataManager:
         if self.displayShortname:
             self.shortname = self.displayShortname.lower()
 
-        if "Indent" not in self.manuallySetKeys and doc.indentInfo and doc.indentInfo.size:
+        if "indent" not in self.explicitAttrs and doc.indentInfo and doc.indentInfo.size:
             self.indent = doc.indentInfo.size
 
         if self.dieOn:
             m.state.dieOn = self.dieOn
 
     def validate(self, doc: t.SpecT) -> bool:
-        if doc.doctype.group.name == "BYOS":
+        if doc.doctype.group and doc.doctype.group.name == "BYOS":
             return True
 
         if not self.hasMetadata:
@@ -235,32 +272,32 @@ class MetadataManager:
             return False
 
         requiredMd = [
-            keys.KNOWN_KEYS["Status"],
-            keys.KNOWN_KEYS["Shortname"],
-            keys.KNOWN_KEYS["Title"],
+            keys.KNOWN_KEYS["status"],
+            keys.KNOWN_KEYS["shortname"],
+            keys.KNOWN_KEYS["title"],
         ]
 
         if doc.doctype.status:
             for mdName in doc.doctype.status.requires:
-                if mdName in keys.KNOWN_KEYS:
-                    requiredMd.append(keys.KNOWN_KEYS[mdName])
+                if (reqMd := keys.KNOWN_KEYS.get(mdName.lower())) is not None:
+                    requiredMd.append(reqMd)
                 else:
                     m.warn(
                         f"Programming error: your Status '{doc.doctype.status.fullName()}' claims to require the unknown metadata '{mdName}'. Please report this to the maintainer.",
                     )
         if doc.doctype.group:
             for mdName in doc.doctype.group.requires:
-                if mdName in keys.KNOWN_KEYS:
-                    requiredMd.append(keys.KNOWN_KEYS[mdName])
+                if (reqMd := keys.KNOWN_KEYS.get(mdName.lower())) is not None:
+                    requiredMd.append(reqMd)
                 else:
                     m.warn(
                         f"Programming error: your Group '{doc.doctype.group.fullName()}' claims to require the unknown metadata '{mdName}'. Please report this to the maintainer.",
                     )
 
         if not self.noEditor:
-            requiredMd.append(keys.KNOWN_KEYS["Editor"])
+            requiredMd.append(keys.KNOWN_KEYS["editor"])
         if not self.noAbstract:
-            requiredMd.append(keys.KNOWN_KEYS["Abstract"])
+            requiredMd.append(keys.KNOWN_KEYS["abstract"])
 
         errors = []
         for md in requiredMd:
@@ -271,222 +308,364 @@ class MetadataManager:
             return False
 
         if (
-            doc.doctype.status.name in ("CG-LIVING", "CG-SNAPSHOT")
+            doc.doctype.status
+            and doc.doctype.status.name in ("CG-LIVING", "CG-SNAPSHOT")
             and "cg-foot" in self.boilerplate
             and (doc.doctype.status.name == "CG-SNAPSHOT" or (self.cgMaturity or "draft") != "unmaintained")
-            and "cg-issues-url" not in doc.macros
+            and "CG-ISSUES-URL" not in doc.macros
         ):
             m.warn(
                 "Neither 'Issue Tracking' nor 'Repository' is set; the [CG-ISSUES-URL] text macro will not be defined.",
             )
         return True
 
-    def fillTextMacros(self, macros: t.DefaultDict[str, str], doc: t.SpecT) -> None:
+    def fillTextMacros(
+        self,
+        macros: t.DefaultDict[str, str],
+        doc: t.SpecT,
+        *,
+        nodeMacros: dict[str, list[h.ParserNode]] | None = None,
+        parseHtmlMacros: bool = True,
+    ) -> None:
         # Fills up a set of text macros based on metadata.
+        # HTML-bearing metadata fields keep their original text in `macros` as a plain-text fallback
+        # and (when `parseHtmlMacros=True`) are parsed once into `nodeMacros` for direct injection.
         if self.title:
-            macros["title"] = h.parseTitle(
-                self.title,
-                h.ParseConfig.fromSpec(doc, context="Title metadata"),
-                context="Title metadata",
-            )
+            macros["TITLE"] = self.title
         if self.h1:
-            macros["spectitle"] = h.parseText(
-                self.h1,
-                h.ParseConfig.fromSpec(doc, context="H1 metadata"),
-                context="H1 metadata",
-            )
+            macros["SPECTITLE"] = self.h1
         elif self.title:
-            macros["spectitle"] = h.parseText(
-                self.title,
-                h.ParseConfig.fromSpec(doc, context="Title metadata"),
-                context="Title metadata",
-            )
+            macros["SPECTITLE"] = self.title
         if self.displayShortname:
-            macros["shortname"] = self.displayShortname
-        if self.statusText:
-            macros["statustext"] = parsedTextFromRawLines(
-                self.statusText,
-                doc=doc,
-                context="Status Text metadata",
-            )
-        else:
-            macros["statustext"] = ""
-        macros["level"] = str(self.level)
+            macros["SHORTNAME"] = self.displayShortname
+        macros["STATUSTEXT"] = _joinRawLines(self.statusText) if self.statusText else ""
+        macros["LEVEL"] = str(self.level)
         if self.displayVshortname:
-            macros["vshortname"] = self.displayVshortname
-        if doc.doctype.status.name == "FINDING" and doc.doctype.group:
-            macros["longstatus"] = f"Finding of the {doc.doctype.group.name}"
-        elif doc.doctype.status.name == "DRAFT-FINDING" and doc.doctype.group:
-            macros["longstatus"] = f"Draft Finding of the {doc.doctype.group.name}"
+            macros["VSHORTNAME"] = self.displayVshortname
+        if doc.doctype.status and doc.doctype.status.name == "FINDING" and doc.doctype.group:
+            macros["LONGSTATUS"] = _t("Finding of the {group}").format(group=doc.doctype.group.name)
+        elif doc.doctype.status and doc.doctype.status.name == "DRAFT-FINDING" and doc.doctype.group:
+            macros["LONGSTATUS"] = _t("Draft Finding of the {group}").format(group=doc.doctype.group.name)
         elif doc.doctype.status:
-            macros["longstatus"] = doc.doctype.status.longName
+            macros["LONGSTATUS"] = doc.doctype.status.longName
         else:
-            macros["longstatus"] = ""
-        if doc.doctype.group.name == "W3C":
+            macros["LONGSTATUS"] = ""
+        if doc.doctype.group and doc.doctype.group.name == "W3C" and doc.doctype.status:
             if doc.doctype.status.name in ("LCWD", "FPWD"):
-                macros["status"] = "WD"
+                macros["STATUS"] = "WD"
             elif doc.doctype.status.name in ("NOTE-FPWD", "NOTE-WD"):
-                macros["status"] = "DNOTE"
+                macros["STATUS"] = "DNOTE"
             elif doc.doctype.status.name in ("WG-NOTE", "IG-NOTE"):
-                macros["status"] = "NOTE"
+                macros["STATUS"] = "NOTE"
             elif doc.doctype.status.name == "NOTE-ED":
-                macros["status"] = "ED"
-            elif doc.doctype.status:
-                macros["status"] = doc.doctype.status.name
+                macros["STATUS"] = "ED"
+            else:
+                macros["STATUS"] = doc.doctype.status.name
         elif doc.doctype.status:
-            macros["status"] = doc.doctype.status.name
+            macros["STATUS"] = doc.doctype.status.name
         if self.workStatus:
-            macros["workstatus"] = self.workStatus
-        if doc.doctype.status.name in ("CG-LIVING", "CG-SNAPSHOT"):
+            macros["WORKSTATUS"] = self.workStatus
+        if doc.doctype.status and doc.doctype.status.name in ("CG-LIVING", "CG-SNAPSHOT"):
             maturity = self.cgMaturity or "draft"
-            macros["cg-maturity"] = maturity
-            macros["cg-maturity-label"] = maturity.capitalize()
+            macros["CG-MATURITY"] = maturity
+            macros["CG-MATURITY-LABEL"] = maturity.capitalize()
             if maturity == "transferred" and not self.cgTransferredTo:
                 m.warn(
                     "CG Maturity is 'transferred' but CG Transferred To is not set; the notice will not name an organization.",
                 )
-            macros["cg-transferred-to"] = self.cgTransferredTo or "Another organization"
+            macros["CG-TRANSFERRED-TO"] = self.cgTransferredTo or _t("Another organization")
             shortname = self.displayShortname or ""
-            macros["cg-snapshots-index"] = f"https://incubation.w3.org/specs/{shortname}/snapshots/"
-            macros["cg-snapshot-address"] = (
+            macros["CG-SNAPSHOTS-INDEX"] = f"https://incubation.w3.org/specs/{shortname}/snapshots/"
+            macros["CG-SNAPSHOT-ADDRESS"] = (
                 f"https://incubation.w3.org/specs/{shortname}-{self.date.strftime('%Y%m%d')}/"
             )
             # Where "Get involved" sends feedback. The repository itself is the
             # fallback for a spec with no issue tracker.
             if self.issues:
-                macros["cg-issues-url"] = self.issues[0][1]
+                macros["CG-ISSUES-URL"] = self.issues[0][1]
             elif self.repository:
-                macros["cg-issues-url"] = self.repository.url
+                macros["CG-ISSUES-URL"] = self.repository.url
         if self.TR:
-            macros["latest"] = self.TR
+            macros["LATEST"] = self.TR
         if self.abstract:
-            macros["abstract"] = parsedTextFromRawLines(
-                self.abstract,
-                doc=doc,
-                context="Abstract metadata",
-            )
+            macros["ABSTRACT"] = _joinRawLines(self.abstract)
         elif self.noAbstract:
-            macros["abstract"] = ""
-        macros["year"] = str(self.date.year)
-        macros["date"] = self.date.strftime(f"{self.date.day} %B %Y")
-        macros["date-dmmy"] = self.date.strftime(f"{self.date.day} %B %Y")  # same as plain 'date'
-        macros["cdate"] = self.date.strftime("%Y%m%d")
-        macros["isodate"] = self.date.strftime("%Y-%m-%d")
-        macros["date-my"] = self.date.strftime("%b %Y")
-        macros["date-mmy"] = self.date.strftime("%B %Y")
+            macros["ABSTRACT"] = ""
+        macros["YEAR"] = str(self.date.year)
+        macros["DATE"] = self.date.strftime(f"{self.date.day} %B %Y")
+        macros["DATE-DMMY"] = self.date.strftime(f"{self.date.day} %B %Y")  # same as plain 'DATE'
+        macros["CDATE"] = self.date.strftime("%Y%m%d")
+        macros["ISODATE"] = self.date.strftime("%Y-%m-%d")
+        macros["DATE-MY"] = self.date.strftime("%b %Y")
+        macros["DATE-MMY"] = self.date.strftime("%B %Y")
         if isinstance(self.expires, date):
-            macros["expires"] = self.expires.strftime(f"{self.expires.day} %B %Y")
-            macros["expires-dmmy"] = self.expires.strftime(f"{self.expires.day} %B %Y")  # same as plain 'expires'
-            macros["cexpires"] = self.expires.strftime("%Y%m%d")
-            macros["isoexpires"] = self.expires.strftime("%Y-%m-%d")
-            macros["expires-my"] = self.expires.strftime("%b %Y")
-            macros["expires-mmy"] = self.expires.strftime("%B %Y")
+            macros["EXPIRES"] = self.expires.strftime(f"{self.expires.day} %B %Y")
+            macros["EXPIRES-DMMY"] = self.expires.strftime(f"{self.expires.day} %B %Y")  # same as plain 'EXPIRES'
+            macros["CEXPIRES"] = self.expires.strftime("%Y%m%d")
+            macros["ISOEXPIRES"] = self.expires.strftime("%Y-%m-%d")
+            macros["EXPIRES-MY"] = self.expires.strftime("%b %Y")
+            macros["EXPIRES-MMY"] = self.expires.strftime("%B %Y")
         if self.deadline:
-            macros["deadline"] = self.deadline.strftime(f"{self.deadline.day} %B %Y")
-            macros["isodeadline"] = self.deadline.strftime("%Y-%m-%d")
-        if doc.doctype.org.name == "W3C" and "Date" in doc.doctype.status.requires:
+            macros["DEADLINE"] = self.deadline.strftime(f"{self.deadline.day} %B %Y")
+            macros["ISODEADLINE"] = self.deadline.strftime("%Y-%m-%d")
+        if (
+            doc.doctype.org
+            and doc.doctype.org.name == "W3C"
+            and doc.doctype.status
+            and "Date" in doc.doctype.status.requires
+        ):
             status_name = doc.doctype.status.name
             if status_name == "NOTE-WD":
                 status_name = "DNOTE"
-            macros["version"] = (
-                f"https://www.w3.org/TR/{macros['year']}/{status_name}-{macros['vshortname']}-{macros['cdate']}/"
+            macros["VERSION"] = (
+                f"https://www.w3.org/TR/{macros['YEAR']}/{status_name}-{macros['VSHORTNAME']}-{macros['CDATE']}/"
             )
-            macros["history"] = f"https://www.w3.org/standards/history/{self.displayVshortname}/"
+            macros["HISTORY"] = f"https://www.w3.org/standards/history/{self.displayVshortname}/"
         elif self.ED:
-            macros["version"] = self.ED
+            macros["VERSION"] = self.ED
         if self.warning and len(self.warning) >= 2:
-            macros["replacedby"] = self.warning[1]
+            macros["REPLACEDBY"] = self.warning[1]
         if self.warning and len(self.warning) >= 3:
-            macros["snapshotid"] = self.warning[2]
+            macros["SNAPSHOTID"] = self.warning[2]
         if self.warning and len(self.warning) >= 4:
-            macros["snapshoturl"] = self.warning[3]
+            macros["SNAPSHOTURL"] = self.warning[3]
         if self.logo:
-            macros["logo"] = self.logo
+            macros["LOGO"] = self.logo
         if self.repository:
-            macros["repository"] = self.repository.name or _t("Unnamed Repo")
-            macros["repositoryurl"] = self.repository.url
+            macros["REPOSITORY"] = self.repository.name or _t("Unnamed Repo")
+            macros["REPOSITORYURL"] = self.repository.url
         if self.mailingList:
-            macros["mailinglist"] = self.mailingList
+            macros["MAILINGLIST"] = self.mailingList
         if self.mailingListArchives:
-            macros["mailinglistarchives"] = self.mailingListArchives
-        if doc.doctype.org.name == "W3C":
+            macros["MAILINGLISTARCHIVES"] = self.mailingListArchives
+        if doc.doctype.org and doc.doctype.org.name == "W3C" and doc.doctype.status:
             statusName = doc.doctype.status.name
             if statusName == "FPWD":
-                macros["w3c-stylesheet-url"] = "https://www.w3.org/StyleSheets/TR/2021/W3C-WD"
-                macros["w3c-status-url"] = "https://www.w3.org/standards/types/#FPWD"
+                macros["W3C-STYLESHEET-URL"] = "https://www.w3.org/StyleSheets/TR/2021/W3C-WD"
+                macros["W3C-STATUS-URL"] = "https://www.w3.org/standards/types/#FPWD"
             elif statusName in ("NOTE-FPWD", "NOTE-WD"):
-                macros["w3c-stylesheet-url"] = "https://www.w3.org/StyleSheets/TR/2021/W3C-DNOTE"
-                macros["w3c-status-url"] = "https://www.w3.org/standards/types/#DNOTE"
+                macros["W3C-STYLESHEET-URL"] = "https://www.w3.org/StyleSheets/TR/2021/W3C-DNOTE"
+                macros["W3C-STATUS-URL"] = "https://www.w3.org/standards/types/#DNOTE"
             elif statusName == "FINDING":
-                macros["w3c-stylesheet-url"] = "https://www.w3.org/StyleSheets/TR/2021/base.css"
-                macros["w3c-status-url"] = "https://tag.w3.org/findings/"
+                macros["W3C-STYLESHEET-URL"] = "https://www.w3.org/StyleSheets/TR/2021/base.css"
+                macros["W3C-STATUS-URL"] = "https://tag.w3.org/findings/"
             elif statusName == "DRAFT-FINDING":
-                macros["w3c-stylesheet-url"] = "https://www.w3.org/StyleSheets/TR/2021/base.css"
-                macros["w3c-status-url"] = "https://tag.w3.org/findings/"
+                macros["W3C-STYLESHEET-URL"] = "https://www.w3.org/StyleSheets/TR/2021/base.css"
+                macros["W3C-STATUS-URL"] = "https://tag.w3.org/findings/"
             elif statusName == "CG-DRAFT":
-                macros["w3c-stylesheet-url"] = "https://www.w3.org/StyleSheets/TR/2021/cg-draft"
-                macros["w3c-status-url"] = "https://www.w3.org/standards/types/#CG-DRAFT"
+                macros["W3C-STYLESHEET-URL"] = "https://www.w3.org/StyleSheets/TR/2021/cg-draft"
+                macros["W3C-STATUS-URL"] = "https://www.w3.org/standards/types/#CG-DRAFT"
             elif statusName == "CG-FINAL":
-                macros["w3c-stylesheet-url"] = "https://www.w3.org/StyleSheets/TR/2021/cg-final"
-                macros["w3c-status-url"] = "https://www.w3.org/standards/types/#CG-FINAL"
+                macros["W3C-STYLESHEET-URL"] = "https://www.w3.org/StyleSheets/TR/2021/cg-final"
+                macros["W3C-STATUS-URL"] = "https://www.w3.org/standards/types/#CG-FINAL"
             elif statusName == "NOTE-ED":
-                macros["w3c-stylesheet-url"] = "https://www.w3.org/StyleSheets/TR/2021/W3C-ED"
-                macros["w3c-status-url"] = "https://www.w3.org/standards/types/#ED"
+                macros["W3C-STYLESHEET-URL"] = "https://www.w3.org/StyleSheets/TR/2021/W3C-ED"
+                macros["W3C-STATUS-URL"] = "https://www.w3.org/standards/types/#ED"
             elif statusName == "STATEMENT":
-                macros["w3c-stylesheet-url"] = "https://www.w3.org/StyleSheets/TR/2021/W3C-STMT"
-                macros["w3c-status-url"] = "https://www.w3.org/standards/types/#STMT"
+                macros["W3C-STYLESHEET-URL"] = "https://www.w3.org/StyleSheets/TR/2021/W3C-STMT"
+                macros["W3C-STATUS-URL"] = "https://www.w3.org/standards/types/#STMT"
             else:
-                macros["w3c-stylesheet-url"] = f"https://www.w3.org/StyleSheets/TR/2021/W3C-{statusName}"
-                macros["w3c-status-url"] = f"https://www.w3.org/standards/types/#{statusName}"
+                macros["W3C-STYLESHEET-URL"] = f"https://www.w3.org/StyleSheets/TR/2021/W3C-{statusName}"
+                macros["W3C-STATUS-URL"] = f"https://www.w3.org/standards/types/#{statusName}"
         if self.customWarningText is not None:
-            macros["customwarningtext"] = parsedTextFromRawLines(
-                self.customWarningText,
-                doc=doc,
-                context="Custom Warning Text metadata",
-            )
+            macros["CUSTOMWARNINGTEXT"] = _joinRawLines(self.customWarningText) if self.customWarningText else ""
         if self.customWarningTitle is not None:
-            macros["customwarningtitle"] = h.parseText(
-                self.customWarningTitle,
-                h.ParseConfig.fromSpec(doc, context="Custom Warning Title metadata"),
-                context="Custom Warning Title metadata",
-            )
-        # Custom macros
+            macros["CUSTOMWARNINGTITLE"] = self.customWarningTitle
+        # Custom macros (applied before parsing HTML-bearing metadata fields so custom
+        # macros expand inside Title/Abstract/Status Text while still winning on name collision).
+        customNames: set[str] = set()
         for name, text in self.customTextMacros:
-            macros[name.lower()] = text
+            upper = name.upper()
+            macros[upper] = text
+            customNames.add(upper)
+            if nodeMacros is not None:
+                nodeMacros.pop(upper, None)
+
+        if not parseHtmlMacros:
+            return
+
+        if nodeMacros is None:
+            if self.title and "TITLE" not in customNames:
+                macros["TITLE"] = h.parseTitle(
+                    self.title,
+                    h.ParseConfig.fromSpec(doc, context="Title metadata"),
+                    context="Title metadata",
+                )
+            if (self.h1 or self.title) and "SPECTITLE" not in customNames:
+                specTitleText, specTitleCtx = (self.h1, "H1 metadata") if self.h1 else (self.title, "Title metadata")
+                assert specTitleText is not None
+                macros["SPECTITLE"] = h.parseText(
+                    specTitleText,
+                    h.ParseConfig.fromSpec(doc, context=specTitleCtx),
+                    context=specTitleCtx,
+                )
+            if self.statusText and "STATUSTEXT" not in customNames:
+                macros["STATUSTEXT"] = parsedTextFromRawLines(
+                    self.statusText,
+                    doc=doc,
+                    context="Status Text metadata",
+                )
+            if self.abstract and "ABSTRACT" not in customNames:
+                macros["ABSTRACT"] = parsedTextFromRawLines(
+                    self.abstract,
+                    doc=doc,
+                    context="Abstract metadata",
+                )
+            if self.customWarningText is not None and "CUSTOMWARNINGTEXT" not in customNames:
+                macros["CUSTOMWARNINGTEXT"] = parsedTextFromRawLines(
+                    self.customWarningText,
+                    doc=doc,
+                    context="Custom Warning Text metadata",
+                )
+            if self.customWarningTitle is not None and "CUSTOMWARNINGTITLE" not in customNames:
+                macros["CUSTOMWARNINGTITLE"] = h.parseText(
+                    self.customWarningTitle,
+                    h.ParseConfig.fromSpec(doc, context="Custom Warning Title metadata"),
+                    context="Custom Warning Title metadata",
+                )
+            return
+
+        parsedTitleNodes: list[h.ParserNode] | None = None
+        if self.title and "TITLE" not in customNames:
+            parsedTitleNodes = list(
+                h.nodesFromHtml(
+                    self.title,
+                    h.ParseConfig.fromSpec(doc, context="Title metadata"),
+                    closeElements=True,
+                    context="Title metadata",
+                ),
+            )
+            titleNodes: list[h.ParserNode] = [n for n in parsedTitleNodes if isinstance(n, h.Text)]
+            nodeMacros["TITLE"] = titleNodes
+            macros["TITLE"] = h.strFromNodes(titleNodes)
+        if (self.h1 or self.title) and "SPECTITLE" not in customNames:
+            if self.h1:
+                nodeMacros["SPECTITLE"] = list(
+                    h.nodesFromHtml(
+                        self.h1,
+                        h.ParseConfig.fromSpec(doc, context="H1 metadata"),
+                        closeElements=True,
+                        context="H1 metadata",
+                    ),
+                )
+            elif parsedTitleNodes is not None:
+                nodeMacros["SPECTITLE"] = parsedTitleNodes
+            else:
+                assert self.title is not None
+                nodeMacros["SPECTITLE"] = list(
+                    h.nodesFromHtml(
+                        self.title,
+                        h.ParseConfig.fromSpec(doc, context="Title metadata"),
+                        closeElements=True,
+                        context="Title metadata",
+                    ),
+                )
+        if "STATUSTEXT" not in customNames:
+            if self.statusText:
+                nodeMacros["STATUSTEXT"] = parsedNodesFromRawLines(
+                    self.statusText,
+                    doc=doc,
+                    context="Status Text metadata",
+                )
+            else:
+                nodeMacros.pop("STATUSTEXT", None)
+        if "ABSTRACT" not in customNames:
+            if self.abstract:
+                nodeMacros["ABSTRACT"] = parsedNodesFromRawLines(
+                    self.abstract,
+                    doc=doc,
+                    context="Abstract metadata",
+                )
+            elif self.noAbstract:
+                nodeMacros.pop("ABSTRACT", None)
+        if self.customWarningText is not None and "CUSTOMWARNINGTEXT" not in customNames:
+            if self.customWarningText:
+                nodeMacros["CUSTOMWARNINGTEXT"] = parsedNodesFromRawLines(
+                    self.customWarningText,
+                    doc=doc,
+                    context="Custom Warning Text metadata",
+                )
+            else:
+                nodeMacros.pop("CUSTOMWARNINGTEXT", None)
+        if self.customWarningTitle is not None and "CUSTOMWARNINGTITLE" not in customNames:
+            nodeMacros["CUSTOMWARNINGTITLE"] = list(
+                h.nodesFromHtml(
+                    self.customWarningTitle,
+                    h.ParseConfig.fromSpec(doc, context="Custom Warning Title metadata"),
+                    closeElements=True,
+                    context="Custom Warning Title metadata",
+                ),
+            )
+
+
+def _joinRawLines(lines: list[str]) -> str:
+    return "".join(line.rstrip() + "\n" for line in lines)
+
+
+def parsedNodesFromRawLines(lines: list[str], doc: t.SpecT, context: str) -> list[h.ParserNode]:
+    if len(lines) == 0:
+        return []
+    return list(
+        h.nodesFromHtml(
+            _joinRawLines(lines),
+            h.ParseConfig.fromSpec(doc, context=context),
+            closeElements=True,
+            context=context,
+            blockMarkdown=True,
+        ),
+    )
 
 
 def parsedTextFromRawLines(lines: list[str], doc: t.SpecT, context: str) -> str:
     if len(lines) == 0:
         return ""
-    lines = [line.rstrip() + "\n" for line in lines]
-    nodes = h.nodesFromHtml(
-        "".join(lines),
-        h.ParseConfig.fromSpec(doc, context=context),
-        context=context,
-        blockMarkdown=True,
-    )
-    return h.strFromNodes(nodes)
+    return h.strFromNodes(parsedNodesFromRawLines(lines, doc=doc, context=context))
 
 
-def parse(text: str, *, extracted: h.ExtractedMetadata | None = None) -> MetadataManager:
+def parse(text: str, *, extracted: h.ExtractedMetadata | None = None) -> MetadataLayer:
     # Extracts all <pre/xmp class=metadata> blocks near the start of the document
     # using the HTML parser and parses their key: value lines.
-    # Returns a filled MetadataManager object.
+    # Returns a sparse MetadataLayer object.
     if extracted is None:
         extracted = h.extractMetadata(text)
 
-    md = MetadataManager()
+    md = MetadataLayer()
     for block in extracted.blocks:
         md.hasMetadata = True
         lastKey: str | None = None
         multilineVal = False
+        inComment = False
+        commentStartLine: int | None = None
         startLine = block.startTag.endLine
         for offset, lineText in enumerate(block.data.splitlines(keepends=True)):
             lineNum = startLine + offset
-            # Skip newlines except for multiline blocks
-            if lineText.strip() == "" and not multilineVal:
+            if inComment:
+                endIdx = lineText.find("-->")
+                if endIdx != -1:
+                    inComment = False
+                    if lineText[endIdx + 3 :].strip() != "":
+                        m.die(
+                            "Significant text isn't allowed after '-->' closing a comment in metadata.",
+                            lineNum=lineNum,
+                        )
                 continue
-            if lastKey and (lineText.strip() == "" or re.match(r"\s+", lineText)):
+            if lineText.startswith("<!--"):
+                endIdx = lineText.find("-->", 4)
+                if endIdx != -1:
+                    if lineText[endIdx + 3 :].strip() != "":
+                        m.die(
+                            "Significant text isn't allowed after '-->' closing a comment in metadata.",
+                            lineNum=lineNum,
+                        )
+                else:
+                    inComment = True
+                    commentStartLine = lineNum
+                continue
+            stripped = lineText.strip()
+            # Skip newlines except for multiline blocks
+            if stripped == "" and not multilineVal:
+                continue
+            if lastKey and (stripped == "" or re.match(r"\s+", lineText)):
                 # empty lines, or lines that start with 1+ spaces, continue previous key
                 md.addData(lastKey, lineText, lineNum=lineNum)
             else:
@@ -494,21 +673,24 @@ def parse(text: str, *, extracted: h.ExtractedMetadata | None = None) -> Metadat
                 if match:
                     key = match[1].strip()
                     val = match[2].strip()
-                    if key in keys.KNOWN_KEYS and keys.KNOWN_KEYS[key].multiline:
+                    mdEntry = keys.KNOWN_KEYS.get(key.lower())
+                    if mdEntry and mdEntry.multiline:
                         multilineVal = True
                     elif key.startswith("!"):
                         multilineVal = True
                     else:
                         multilineVal = False
                     md.addData(key, val, lineNum=lineNum)
-                    lastKey = match[1]
+                    lastKey = key
                 else:
                     m.die(
                         f"Incorrectly formatted metadata line:\n{lineText}",
                         lineNum=lineNum,
                     )
                     continue
-    if extracted.h1Title is not None and md.title is None:
+        if inComment:
+            m.die("Unclosed HTML comment in metadata block.", lineNum=commentStartLine)
+    if extracted.h1Title is not None and "title" not in md.values:
         md.addData("Title", extracted.h1Title, lineNum=extracted.h1Line)
     return md
 
@@ -596,11 +778,11 @@ def spaceIndentFromLine(line: str) -> int:
     return len(line)
 
 
-def fromCommandLine(overrides: list[str]) -> MetadataManager:
+def fromCommandLine(overrides: list[str]) -> MetadataLayer:
     # Given a list of strings representing command-line arguments,
     # finds the args that correspond to metadata keys
-    # and fills a MetadataManager accordingly.
-    md = MetadataManager()
+    # and fills a MetadataLayer accordingly.
+    md = MetadataLayer()
     for o in overrides:
         match = re.match(r"--md-([^ =]+)=(.+)", o)
         if not match:
@@ -608,18 +790,16 @@ def fromCommandLine(overrides: list[str]) -> MetadataManager:
             continue
         # Convert the key into a metadata name
         key = match.group(1).replace("-", " ")
-        if key not in ("ED", "TR"):
-            key = key.title()
         val = match.group(2).strip()
         md.addData(key, val)
     return md
 
 
-def fromJson(data: str, source: str) -> MetadataManager:
-    md = MetadataManager()
+def fromJson(data: str, source: str) -> MetadataLayer:
+    md = MetadataLayer()
     try:
-        defaults = json.loads(data, object_pairs_hook=OrderedDict)
-    except Exception as e:
+        defaults = json.loads(data)
+    except json.JSONDecodeError as e:
         if data != "":
             if source == "computed-metadata":
                 m.die(
@@ -678,21 +858,65 @@ def parseDoc(doc: t.SpecT) -> None:
         and h.hasByClass(doc, doc.md.issueClass)
     ):
         # There's at least one inline issue.
-        doc.md.issues.append(("Inline In Spec", "#issues-index"))
+        doc.md.issues.append((_t("Inline In Spec"), "#issues-index"))
 
 
-def join(*sources: MetadataManager | None) -> MetadataManager:
-    """
-    MetadataManager is a monoid
-    """
-    md = MetadataManager()
-    md.hasMetadata = any(x.hasMetadata for x in sources if x)
-    for mdsource in sources:
-        if mdsource is None:
+def merge(*layers: MetadataLayer | None) -> MetadataLayer:
+    """Associatively combine sparse metadata layers from lowest to highest precedence."""
+    merged = MetadataLayer()
+    merged.hasMetadata = any(layer.hasMetadata for layer in layers if layer is not None)
+    for layer in layers:
+        if layer is None:
             continue
-        for k in mdsource.manuallySetKeys:
-            mdentry = keys.KNOWN_KEYS[k]
-            md.addParsedData(k, getattr(mdsource, mdentry.attrName))
-        for k, v in mdsource.otherMetadata.items():
-            md.otherMetadata.setdefault(k, []).extend(v)
+        for attr in layer.resets:
+            merged.resets.add(attr)
+            merged.values.pop(attr, None)
+        for attr, val in layer.values.items():
+            entry = keys.ATTR_METADATA[attr]
+            if attr in merged.values:
+                merged.values[attr] = entry.merge.combine(merged.values[attr], val)
+            else:
+                merged.values[attr] = entry.merge.copy(val)
+        for k in layer.otherResets:
+            merged.otherResets.add(k)
+            merged.otherMetadata.pop(k, None)
+        for k, vals in layer.otherMetadata.items():
+            merged.otherMetadata.setdefault(k, []).extend(vals)
+    return merged
+
+
+# Seeded initial flags for accumulative metadata keys, applied beneath all caller layers
+# so MetadataManager() stays bare empty for every accumulator and `Reset Metadata` drops them uniformly.
+_DEFAULT_LAYER: MetadataLayer = (
+    MetadataLayer()
+    .addParsedData("Complain About", {"mixed-indents": True})
+    .addParsedData(
+        "Markup Shorthands",
+        {
+            "css": True,
+            "dfn": True,
+            "biblio": True,
+            "markdown-block": True,
+            "markup": True,
+            "http": True,
+            "idl": True,
+            "cddl": True,
+            "algorithm": True,
+            "repository-links": True,
+        },
+    )
+)
+
+
+def resolve(*layers: MetadataLayer | None) -> MetadataManager:
+    """Apply metadata layers (lowest to highest precedence) onto built-in defaults."""
+    userLayers = merge(*layers)
+    combined = merge(_DEFAULT_LAYER, userLayers)
+    md = MetadataManager()
+    md.hasMetadata = combined.hasMetadata
+    for attr, val in combined.values.items():
+        entry = keys.ATTR_METADATA[attr]
+        setattr(md, attr, entry.merge.apply(getattr(md, attr), val))
+    md.explicitAttrs = set(userLayers.values)
+    md.otherMetadata = {k: list(v) for k, v in combined.otherMetadata.items()}
     return md

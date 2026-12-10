@@ -14,7 +14,6 @@ def addSyntaxHighlighting(doc: t.SpecT) -> None:
     normalizeHighlightMarkers(doc)
 
     usedGrammarLangs: set[str] = set()
-    warnedLegacyLangs: set[str] = set()
 
     for gName, gPath in doc.md.highlightGrammars.items():
         doc.highlightGrammars.addGrammarPath(gName, gPath)
@@ -32,16 +31,10 @@ def addSyntaxHighlighting(doc: t.SpecT) -> None:
                 el.set("data-language", lang)
                 el.addClass("highlight")
             else:
-                if lang not in doc.md.legacyHighlights and lang not in warnedLegacyLangs:
-                    warnedLegacyLangs.add(lang)
-                    m.warn(
-                        f"Highlighting '{lang}' uses the legacy slow highlighter. Recommend finding a TextMate grammar and using it with 'Highlight Grammar', or filing an issue on Bikeshed; see https://speced.github.io/bikeshed/#missing-languages.",
-                        el=el,
-                    )
-                from . import legacy
-
-                legacy.highlightEl(el, lang)
-                doc.extraJC.addLegacySyntaxHighlighting()
+                m.die(
+                    f"'{lang}' isn't a known syntax-highlighting language. Provide a TextMate grammar via 'Highlight Grammar' or '<pre class=highlight-grammar>', or see https://speced.github.io/bikeshed/#missing-languages.",
+                    el=el,
+                )
 
         # Find whether to add line numbers
         ln = determineLineNumbers(doc, el)
@@ -58,31 +51,32 @@ def addSyntaxHighlighting(doc: t.SpecT) -> None:
         doc.extraJC.addSyntaxHighlighting(theme=theme, grammars=neededGrammars)
 
 
+_HIGHLIGHTABLE_TAGS = frozenset(("pre", "xmp", "code"))
+
+
 def determineHighlightLang(doc: t.SpecT, el: t.ElementT) -> str | None:
     # Either returns a normalized highlight lang,
     # "none" indicating highlighting was explicitly suppressed,
     # or None indicating the element shouldn't be highlighted.
+    #
+    # Once a highlightable (`<pre>`, `<xmp>`, `<code>`) activates highlighting (from any source),
+    # none of its descendants can override it; they remain bound to that ancestor's language.
+    # Conversely, a non-highlighting state (explicit, inherited, or default) can be overridden
+    # by descendants to opt into highlighting.
     attr: str | None = None
     lang: str | None = None
     cur: t.ElementT | None = el
     while cur is not None:
-        if cur.bsNohighlight:
-            attr, lang = "bs-nohighlight", ""
-            break
-        if cur.rareBs is not None and "bs-highlight" in cur.rareBs:
-            attr, lang = "bs-highlight", cur.rareBs["bs-highlight"]
-            break
-        cur = cur.parent
-    if el.tag == "code":
-        # If an ancestor <pre> triggers highlighting, don't *also* trigger it
-        # on a <code> descendant.
-        pre = el.closestAncestorTag("pre", "xmp")
-        if pre is not None:
-            preLang = determineHighlightLang(doc, pre)
-            if preLang and preLang != "none":
-                if pre.hasOnlyChild() is el and el.bsNohighlight:
-                    return "none"
+        if cur is not el and cur.tag in _HIGHLIGHTABLE_TAGS:
+            ancLang = determineHighlightLang(doc, cur)
+            if ancLang and ancLang != "none":
                 return None
+        if attr is None:
+            if cur.bsNohighlight:
+                attr, lang = "bs-nohighlight", ""
+            elif cur.rareBs is not None and "bs-highlight" in cur.rareBs:
+                attr, lang = "bs-highlight", cur.rareBs["bs-highlight"]
+        cur = cur.parent
     if attr == "bs-nohighlight":
         if wouldOtherwiseHighlight(doc, el):
             return "none"
@@ -173,7 +167,7 @@ def normalizeLanguageName(lang: str | None) -> str | None:
 
 
 def normalizeHighlightMarkers(doc: t.SpecT) -> None:
-    # Translate Prism-style highlighting into Pygment-style
+    # Translate class="lang-*" / "language-*" markers into bs-highlight
     for el in h.findByLangClass(doc):
         if el.hasAttr("bs-highlight"):
             continue

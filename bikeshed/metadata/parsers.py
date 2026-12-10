@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta
 from .. import config, constants, h, highlight, repository, t
 from .. import messages as m
 from ..h.parser import preds
+from ..unset import UNSET
 
 if t.TYPE_CHECKING:
 
@@ -36,9 +37,7 @@ def parseHtmlClass(
     key: str,
     val: str,
     lineNum: str | int | None = None,
-    *,
-    default: str,
-) -> str:
+) -> str | t.UnsetT:
     val = val.strip()
     if isValidHtmlClass(val):
         return val
@@ -46,7 +45,7 @@ def parseHtmlClass(
         f"'{key}' must be a single valid HTML class name (non-empty, with no whitespace or control characters). Got '{val}'.",
         lineNum=lineNum,
     )
-    return default
+    return UNSET
 
 
 def parseLiteralOrNone(key: str, val: str, lineNum: str | int | None) -> str | None:
@@ -63,7 +62,7 @@ def parseLiteralList(key: str, val: str, lineNum: str | int | None) -> list[str]
     return [val]
 
 
-def parseFixedList(key: str, val: str, validValues: list[str], lineNum: str | int | None) -> str | None:
+def parseFixedList(key: str, val: str, validValues: list[str], lineNum: str | int | None) -> str | t.UnsetT:
     val = val.lower()
     if val in validValues:
         return val
@@ -72,29 +71,29 @@ def parseFixedList(key: str, val: str, validValues: list[str], lineNum: str | in
         f"{key} metadata only accepts the values {printableValues}. Got '{val}'.",
         lineNum=lineNum,
     )
-    return None
+    return UNSET
 
 
-def parseStringEnum(key: str, val: str, enum: StringEnum, lineNum: str | int | None) -> str | None:
+def parseStringEnum(key: str, val: str, enum: StringEnum, lineNum: str | int | None) -> str | t.UnsetT:
     val = val.strip().lower()
     if val in enum:
         return val
     printableValues = config.englishFromList(f"'{x}'" for x in list(enum))
     m.die(f"'{key}' must be {printableValues}. Got '{val}'", lineNum=lineNum)
-    return None
+    return UNSET
 
 
-def parseDate(key: str, val: str, lineNum: str | int | None) -> date | None:
+def parseDate(key: str, val: str, lineNum: str | int | None) -> date | t.UnsetT:
     if val == "now":
         return datetime.utcnow().date()
     try:
         return datetime.strptime(val, "%Y-%m-%d").date()
     except ValueError:
         m.die(f'The {key} field must be in the format YYYY-MM-DD - got "{val}" instead.', lineNum=lineNum)
-        return None
+        return UNSET
 
 
-def parseDateOrDuration(key: str, val: str, lineNum: str | int | None) -> date | timedelta | None:
+def parseDateOrDuration(key: str, val: str, lineNum: str | int | None) -> date | timedelta | t.UnsetT | None:
     if val == "now":
         return datetime.utcnow().date()
     if val == "never" or boolish(val) is False:
@@ -110,7 +109,7 @@ def parseDateOrDuration(key: str, val: str, lineNum: str | int | None) -> date |
             f"The {key} field must be an ISO 8601 duration, a date in the format YYYY-MM-DD, now, never, false, no, n, or off. Got '{val}' instead.",
             lineNum=lineNum,
         )
-        return None
+        return UNSET
 
 
 def parseLevel(key: str, val: str, lineNum: str | int | None) -> str:
@@ -124,36 +123,36 @@ def parseInteger(key: str, val: str, lineNum: str | int | None) -> int:
     return int(val)
 
 
-def parseBoolean(key: str, val: str, lineNum: str | int | None) -> bool | None:
+def parseBoolean(key: str, val: str, lineNum: str | int | None) -> bool | t.UnsetT:
     b = boolish(val)
     if b is None:
         m.die(f"The {key} field must be true/false, yes/no, y/n, or on/off. Got '{val}' instead.", lineNum=lineNum)
+        return UNSET
     return b
 
 
-def parseSoftBoolean(key: str, val: str, lineNum: str | int | None) -> bool | t.Literal["maybe"] | None:
+def parseSoftBoolean(key: str, val: str, lineNum: str | int | None) -> bool | t.Literal["maybe"] | t.UnsetT:
     b = boolish(val)
     if b is not None:
         return b
     if val.lower() in ["maybe", "if possible", "if needed"]:
         return "maybe"
     m.die(f"The {key} field must be boolish, or 'maybe'. Got '{val}' instead.", lineNum=lineNum)
-    return None
+    return UNSET
 
 
 def parseBoolishList(
     key: str,
     val: str,
-    default: bool,
+    lineNum: str | int | None = None,
     *,
     validLabels: t.AbstractSet[str] | None = None,
     extraValues: dict[str, bool] | None = None,
-    lineNum: str | int | None = None,
-) -> config.BoolSet:
-    # Parses anything defined as "label <boolish>, label <boolish>" into a BoolSet.
+) -> dict[str, bool]:
+    # Parses "label <boolish>, label <boolish>" into an explicit flag delta dict.
     # validLabels gives an allowlist of valid labels (by default, anything is accepted).
-    # extraValues gives alternate boolish strings you want to allow, such as {"omit":False}
-    boolset = config.BoolSet(default=default)
+    # extraValues gives alternate boolish strings you want to allow, such as {"omit": False}.
+    flags: dict[str, bool] = {}
 
     if extraValues is None:
         extraValues = {}
@@ -170,15 +169,15 @@ def parseBoolishList(
             )
             continue
         if boolstring in extraValues:
-            boolset[name] = extraValues[boolstring]
+            flags[name] = extraValues[boolstring]
         else:
             onoff = boolish(boolstring)
             if isinstance(onoff, bool):
-                boolset[name] = onoff
+                flags[name] = onoff
             else:
                 m.die(f"{key} metadata pieces are a label followed by a boolish. Got:\n{v}", lineNum=lineNum)
                 continue
-    return boolset
+    return flags
 
 
 def boolish(val: str) -> bool | None:
@@ -189,7 +188,7 @@ def boolish(val: str) -> bool | None:
     return None
 
 
-def parseWarning(key: str, val: str, lineNum: str | int | None) -> tuple[str, ...] | None:
+def parseWarning(key: str, val: str, lineNum: str | int | None) -> tuple[str, ...] | t.UnsetT:
     if val.lower() == "obsolete":
         return ("warning-obsolete",)
     if val.lower() == "not ready":
@@ -219,10 +218,47 @@ def parseWarning(key: str, val: str, lineNum: str | int | None) -> tuple[str, ..
   custom""",
         lineNum=lineNum,
     )
-    return None
+    return UNSET
 
 
-def parseEditor(key: str, val: str, lineNum: str | int | None) -> list[dict[str, str | None]]:
+@dataclasses.dataclass(slots=True)
+class Editor:
+    name: str
+    w3cid: str | None = None
+    org: str | None = None
+    orglink: str | None = None
+    link: str | None = None
+    email: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class EditorTerm:
+    singular: str
+    plural: str
+
+
+@dataclasses.dataclass(slots=True)
+class Translation:
+    langCode: str
+    url: str
+    name: str | None = None
+    nativeName: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PreviousVersionUrl:
+    url: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PreviousVersionBiblio:
+    key: str | None = None
+
+
+type PreviousVersion = PreviousVersionUrl | PreviousVersionBiblio
+
+
+def parseEditor(key: str, val: str, lineNum: str | int | None) -> list[Editor]:
     pieces = [h.unescape(piece.strip()) for piece in val.split(",")]
 
     def looksLinkish(string: str) -> bool:
@@ -231,54 +267,47 @@ def parseEditor(key: str, val: str, lineNum: str | int | None) -> list[dict[str,
     def looksEmailish(string: str) -> bool:
         return bool(re.match(r".+@.+\..+", string))
 
-    data = {
-        "name": pieces[0],
-        "w3cid": None,
-        "org": None,
-        "orglink": None,
-        "link": None,
-        "email": None,
-    }
+    data = Editor(name=pieces[0])
     # Handle well-known pieces, split off the ambiguous ones
     ambiguousPieces = []
     for piece in pieces[1:]:
-        if re.match(r"w3cid \d+$", piece) and data["w3cid"] is None:
-            data["w3cid"] = piece[6:]
+        if re.match(r"w3cid \d+$", piece) and data.w3cid is None:
+            data.w3cid = piece[6:]
         else:
             ambiguousPieces.append(piece)
     if len(ambiguousPieces) == 3 and looksLinkish(ambiguousPieces[1]) and looksLinkish(ambiguousPieces[2]):
         # [org, email, url] or [org, url, email]
-        data["org"] = ambiguousPieces[0]
+        data.org = ambiguousPieces[0]
         if looksEmailish(ambiguousPieces[1]):
-            data["email"] = ambiguousPieces[1]
-            data["link"] = ambiguousPieces[2]
+            data.email = ambiguousPieces[1]
+            data.link = ambiguousPieces[2]
         else:
-            data["link"] = ambiguousPieces[1]
-            data["email"] = ambiguousPieces[2]
+            data.link = ambiguousPieces[1]
+            data.email = ambiguousPieces[2]
     elif len(ambiguousPieces) == 2 and looksLinkish(ambiguousPieces[0]) and looksLinkish(ambiguousPieces[1]):
         # [email, url] or [url, email]
         if looksEmailish(ambiguousPieces[0]):
-            data["email"] = ambiguousPieces[0]
-            data["link"] = ambiguousPieces[1]
+            data.email = ambiguousPieces[0]
+            data.link = ambiguousPieces[1]
         else:
-            data["link"] = ambiguousPieces[0]
-            data["email"] = ambiguousPieces[1]
+            data.link = ambiguousPieces[0]
+            data.email = ambiguousPieces[1]
     elif len(ambiguousPieces) == 2 and looksLinkish(ambiguousPieces[1]):
         # [org, email] or [org, url]
-        data["org"] = ambiguousPieces[0]
+        data.org = ambiguousPieces[0]
         if looksEmailish(ambiguousPieces[1]):
-            data["email"] = ambiguousPieces[1]
+            data.email = ambiguousPieces[1]
         else:
-            data["link"] = ambiguousPieces[1]
+            data.link = ambiguousPieces[1]
     elif len(ambiguousPieces) == 1:
         # [org], [email], or [url]
         if looksLinkish(ambiguousPieces[0]):
             if looksEmailish(ambiguousPieces[0]):
-                data["email"] = ambiguousPieces[0]
+                data.email = ambiguousPieces[0]
             else:
-                data["link"] = ambiguousPieces[0]
+                data.link = ambiguousPieces[0]
         else:
-            data["org"] = ambiguousPieces[0]
+            data.org = ambiguousPieces[0]
     elif len(ambiguousPieces) == 0:
         pass
     else:
@@ -288,16 +317,16 @@ def parseEditor(key: str, val: str, lineNum: str | int | None) -> list[dict[str,
         )
         return []
     # Check if the org ends with a link
-    if data["org"] is not None and " " in str(data["org"]) and looksLinkish(data["org"].split()[-1]):
-        pieces = data["org"].split()
-        data["orglink"] = pieces[-1]
-        data["org"] = " ".join(pieces[:-1])
+    if data.org is not None and " " in data.org and looksLinkish(data.org.split()[-1]):
+        pieces = data.org.split()
+        data.orglink = pieces[-1]
+        data.org = " ".join(pieces[:-1])
     # Check if the name ends with an ID.
     # TODO: remove this, it's redundant with the "w3cid ####" piece
-    if data["name"] and re.search(r"\s\d+$", data["name"]):
-        pieces = data["name"].split()
-        data["w3cid"] = pieces[-1]
-        data["name"] = " ".join(pieces[:-1])
+    if data.name and re.search(r"\s\d+$", data.name):
+        pieces = data.name.split()
+        data.w3cid = pieces[-1]
+        data.name = " ".join(pieces[:-1])
     return [data]
 
 
@@ -336,8 +365,8 @@ def parseLinkDefaults(key: str, val: str, lineNum: str | int | None) -> t.LinkDe
     return defaultSpecs
 
 
-def parseBoilerplate(key: str, val: str, lineNum: str | int | None) -> config.BoolSet:
-    boilerplate = config.BoolSet(default=True)
+def parseBoilerplate(key: str, val: str, lineNum: str | int | None) -> dict[str, bool]:
+    boilerplate: dict[str, bool] = {}
     for command in val.split(","):
         pieces = command.lower().strip().split()
         if len(pieces) != 2:
@@ -361,30 +390,28 @@ def parseBoilerplate(key: str, val: str, lineNum: str | int | None) -> config.Bo
     return boilerplate
 
 
-def parseBiblioDisplay(key: str, val: str, lineNum: str | int | None) -> str:
-    return parseStringEnum(key, val, constants.biblioDisplay, lineNum) or constants.biblioDisplay.index
+def parseBiblioDisplay(key: str, val: str, lineNum: str | int | None) -> str | t.UnsetT:
+    return parseStringEnum(key, val, constants.biblioDisplay, lineNum)
 
 
-def parseRefStatus(key: str, val: str, lineNum: str | int | None) -> str:
+def parseRefStatus(key: str, val: str, lineNum: str | int | None) -> str | t.UnsetT:
     # Legacy term that used to be allowed
     if val.strip().lower() == "dated":
         return "snapshot"
-    return parseStringEnum(key, val, constants.refStatus, lineNum) or constants.refStatus.current
+    return parseStringEnum(key, val, constants.refStatus, lineNum)
 
 
-def parseComplainAbout(key: str, val: str, lineNum: str | int | None) -> config.BoolSet:
+def parseComplainAbout(key: str, val: str, lineNum: str | int | None) -> dict[str, bool]:
     validLabels = frozenset(
         ["missing-example-ids", "broken-links", "accidental-2119", "missing-exposed", "mixed-indents"],
     )
-    ret = parseBoolishList(key, val.lower(), default=False, validLabels=validLabels, lineNum=lineNum)
-    return ret
+    return parseBoolishList(key, val.lower(), validLabels=validLabels, lineNum=lineNum)
 
 
-def parseExternalInfotrees(key: str, val: str, lineNum: str | int | None) -> config.BoolSet:
+def parseExternalInfotrees(key: str, val: str, lineNum: str | int | None) -> dict[str, bool]:
     return parseBoolishList(
         key,
         val.lower(),
-        default=False,
         validLabels=frozenset(["anchors.bsdata", "link-defaults.infotree"]),
         lineNum=lineNum,
     )
@@ -400,9 +427,8 @@ def parseLinkedText(key: str, val: str, lineNum: str | int | None) -> list[tuple
     return entries
 
 
-def parseMarkupShorthands(key: str, val: str, lineNum: str | int | None) -> config.BoolSet:
+def parseMarkupShorthands(key: str, val: str, lineNum: str | int | None) -> dict[str, bool]:
     # Format is comma-separated list of shorthand category followed by boolean.
-    # Output is a boolset of the shorthand categories.
     validCategories = frozenset(
         [
             "algorithm",
@@ -422,24 +448,24 @@ def parseMarkupShorthands(key: str, val: str, lineNum: str | int | None) -> conf
             "repository-links",
         ],
     )
-    ret = parseBoolishList(key, val.lower(), lineNum=lineNum, default=False, validLabels=validCategories)
+    ret = parseBoolishList(key, val.lower(), lineNum=lineNum, validLabels=validCategories)
     # markdown is an alias for markdown-inline.
     # TODO: convert all specs to use markdown-inline, and then turn markdown
     # into a shorthand for markdown-*.
-    if ret.explicitTrue("markdown"):
+    if ret.get("markdown") is True:
         ret["markdown-inline"] = True
         del ret["markdown"]
     return ret
 
 
-def parseInlineGithubIssues(key: str, val: str, lineNum: str | int | None) -> t.Literal[False] | str:
+def parseInlineGithubIssues(key: str, val: str, lineNum: str | int | None) -> t.Literal[False] | str | t.UnsetT:
     val = val.lower()
     if val in ["title", "full"]:
         return val
     b = boolish(val)
     if b is None:
-        m.die(f"Inline Github Issues must be 'title', 'full' or a boolish value. Got: '{val}'", lineNum=lineNum)
-        return False
+        m.die(f"{key} must be 'title', 'full' or a boolish value. Got: '{val}'", lineNum=lineNum)
+        return UNSET
     if b is True:
         return "full"
     return False
@@ -459,7 +485,7 @@ def parseTextMacro(key: str, val: str, lineNum: str | int | None) -> list[tuple[
     return [(name, text)]
 
 
-def parseWorkStatus(key: str, val: str, lineNum: str | int | None) -> str | None:
+def parseWorkStatus(key: str, val: str, lineNum: str | int | None) -> str | t.UnsetT:
     return parseFixedList(
         key,
         val,
@@ -468,27 +494,27 @@ def parseWorkStatus(key: str, val: str, lineNum: str | int | None) -> str | None
     )
 
 
-def parseRepository(key: str, val: str, lineNum: str | int | None) -> repository.Repository | None:
+def parseRepository(key: str, val: str, lineNum: str | int | None) -> repository.Repository | t.UnsetT:
     # Shortname followed by url, or just url.
     # If just url, I'll try to recognize the shortname from it; otherwise it's the url again.
     val = val.strip()
     pieces = val.split(None, 1)
     if len(pieces) == 2:
-        return repository.Repository(url=pieces[0], name=pieces[1])
+        return repository.UnknownRepository(url=pieces[0], name=pieces[1])
     if len(pieces) == 1:
         # Try to recognize a GitHub url
-        match = re.match(r"https://github\.([\w.-]+)/([\w-]+)/([\w-]+)/?$", val)
-        if match:
-            return repository.GithubRepository(*match.groups())
+        ghRepo = repository.parseGithubRepositoryUrl(val)
+        if ghRepo is not None:
+            return ghRepo
         # If you just provide a user/repo pair, assume it's a github.com repo.
         # Will provide ways to opt into other repos when people care.
-        match = re.match(r"([\w-]+)/([\w-]+)$", val)
-        if match:
+        match = re.match(r"([\w-]+)/([\w.-]+)$", val)
+        if match and match.group(2) not in (".", ".."):
             return repository.GithubRepository("com", *match.groups())
         # Otherwise just use the url as the shortname
-        return repository.Repository(url=val)
+        return repository.UnknownRepository(url=val)
     m.die(f"Repository must be a url, optionally followed by a shortname. Got '{val}'", lineNum=lineNum)
-    return None
+    return UNSET
 
 
 def parseTranslateIDs(key: str, val: str, lineNum: str | int | None) -> dict[str, str]:
@@ -503,7 +529,7 @@ def parseTranslateIDs(key: str, val: str, lineNum: str | int | None) -> dict[str
     return translations
 
 
-def parseTranslation(key: str, val: str, lineNum: str | int | None) -> list[dict[str, str | None]]:
+def parseTranslation(key: str, val: str, lineNum: str | int | None) -> list[Translation]:
     # Format is <lang-code> <url> [ [ , name <name-in-spec-lang> ] || [ , native-name <name-in-the-lang> ] ]?
     pieces = val.split(",")
     if not (1 <= len(pieces) <= 3):
@@ -533,7 +559,7 @@ def parseTranslation(key: str, val: str, lineNum: str | int | None) -> list[dict
                 f"Later parts of a Translation line must start with 'name' or 'native-name'. Got:\n{piece}",
                 lineNum=lineNum,
             )
-    return [{"lang-code": langCode, "url": url, "name": name, "native-name": nativeName}]
+    return [Translation(langCode=langCode, url=url, name=name, nativeName=nativeName)]
 
 
 def parseAudience(key: str, val: str, lineNum: str | int | None) -> list[str]:
@@ -579,20 +605,20 @@ def parseAudience(key: str, val: str, lineNum: str | int | None) -> list[str]:
         return []
 
 
-def parseEditorTerm(key: str, val: str, lineNum: str | int | None) -> dict[str, str]:
+def parseEditorTerm(key: str, val: str, lineNum: str | int | None) -> EditorTerm | t.UnsetT:
     values = [x.strip() for x in val.strip().split(",")]
     if len(values) == 2:
-        return {"singular": values[0], "plural": values[1]}
+        return EditorTerm(singular=values[0], plural=values[1])
     m.die(
         f"Editor Term metadata must be two comma-separated terms, giving the singular and plural term for editors. Got '{val}'.",
         lineNum=lineNum,
     )
-    return {"singular": "Editor", "plural": "Editors"}
+    return UNSET
 
 
-def parseMaxToCDepth(key: str, val: str, lineNum: str | int | None) -> int | float:
+def parseMaxToCDepth(key: str, val: str, lineNum: str | int | None) -> int | t.UnsetT | None:
     if val.lower() == "none":
-        return float("inf")
+        return None
     try:
         v = int(val)
     except ValueError:
@@ -600,13 +626,13 @@ def parseMaxToCDepth(key: str, val: str, lineNum: str | int | None) -> int | flo
             f"Max ToC Depth metadata must be 'none' or an integer 1-5. Got '{val}'.",
             lineNum=lineNum,
         )
-        return float("inf")
+        return UNSET
     if not (1 <= v <= 5):
         m.die(
             f"Max ToC Depth metadata must be 'none' or an integer 1-5. Got '{val}'.",
             lineNum=lineNum,
         )
-        return float("inf")
+        return UNSET
     return v
 
 
@@ -615,35 +641,27 @@ def parseMetadataOrder(key: str, val: str, lineNum: str | int | None) -> list[st
     return pieces
 
 
-def parseWptDisplay(key: str, val: str, lineNum: str | int | None) -> str:
-    return parseFixedList(key, val, ["none", "inline", "open", "closed"], lineNum) or "none"
+def parseWptDisplay(key: str, val: str, lineNum: str | int | None) -> str | t.UnsetT:
+    return parseFixedList(key, val, ["none", "inline", "open", "closed"], lineNum)
 
 
-def parseWptErrors(key: str, val: str, lineNum: str | int | None) -> str:
-    return parseFixedList(key, val, ["minimal", "verbose"], lineNum) or "minimal"
+def parseWptErrors(key: str, val: str, lineNum: str | int | None) -> str | t.UnsetT:
+    return parseFixedList(key, val, ["minimal", "verbose"], lineNum)
 
 
-def parsePreviousVersion(key: str, val: str, lineNum: str | int | None) -> list[dict[str, str]]:
+def parsePreviousVersion(key: str, val: str, lineNum: str | int | None) -> list[PreviousVersion]:
     biblioMatch = re.match(r"from biblio(\s+\S+)?", val.lower())
     if biblioMatch:
-        if biblioMatch.group(1):
-            return [{"type": "from-biblio", "value": biblioMatch.group(1).strip()}]
-        return [{"type": "from-biblio-implicit"}]
-    return [{"type": "url", "value": val}]
+        return [PreviousVersionBiblio(biblioMatch.group(1).strip() if biblioMatch.group(1) else None)]
+    return [PreviousVersionUrl(val)]
 
 
-def parseInlineTagCommand(key: str, val: str, lineNum: str | int | None) -> dict[str, str]:
-    tag, _, command = val.strip().partition(" ")
-    command = command.strip()
-    return {tag: command}
+def parseDieOn(key: str, val: str, lineNum: str | int | None) -> str | t.UnsetT:
+    return parseFixedList(key, val, list(m.MESSAGE_LEVELS.keys()), lineNum)
 
 
-def parseDieOn(key: str, val: str, lineNum: str | int | None) -> str:
-    return parseFixedList(key, val, list(m.MESSAGE_LEVELS.keys()), lineNum) or "everything"
-
-
-def parseDieWhen(key: str, val: str, lineNum: str | int | None) -> str:
-    return parseFixedList(key, val, m.DEATH_TIMING, lineNum) or "late"
+def parseDieWhen(key: str, val: str, lineNum: str | int | None) -> str | t.UnsetT:
+    return parseFixedList(key, val, m.DEATH_TIMING, lineNum)
 
 
 def parseIgnoreMdnFailure(key: str, val: str, lineNum: str | int | None) -> list[str]:
@@ -658,21 +676,21 @@ class LinkCheckerTimeout:
     total: int | float = 10
 
 
-def parseLinkCheckerTimeout(key: str, val: str, lineNum: str | int | None) -> LinkCheckerTimeout:
+def parseLinkCheckerTimeout(key: str, val: str, lineNum: str | int | None) -> LinkCheckerTimeout | t.UnsetT:
     vals = val.strip().split()
     if len(vals) != 2:
         m.die(f"Link Checker Timeout metadata needs exactly two numbers. Got: '{val}'.", lineNum=lineNum)
-        return LinkCheckerTimeout()
+        return UNSET
     try:
         each = float(vals[0])
         total = float(vals[1])
     except ValueError:
         m.die(f"Link Checker Timeout metadata needs exactly two numbers. Got: '{val}'.", lineNum=lineNum)
-        return LinkCheckerTimeout()
+        return UNSET
     return LinkCheckerTimeout(each, total)
 
 
-def parseCgMaturity(key: str, val: str, lineNum: str | int | None) -> str | None:
+def parseCgMaturity(key: str, val: str, lineNum: str | int | None) -> str | t.UnsetT:
     return parseFixedList(key, val, ["draft", "transferred", "unmaintained"], lineNum)
 
 
@@ -687,12 +705,79 @@ def parseHighlightGrammar(key: str, val: str, lineNum: str | int | None) -> dict
     return {vals[0]: vals[1]}
 
 
-def parseHighlightTheme(key: str, val: str, lineNum: str | int | None) -> str:
+def parseHighlightTheme(key: str, val: str, lineNum: str | int | None) -> str | t.UnsetT:
     val = val.strip().lower()
     if val not in highlight.grammarmanager.SUPPORTED_THEMES:
         m.die(
             f"Unknown Highlight Theme '{val}'. Supported themes are: {', '.join(sorted(highlight.grammarmanager.SUPPORTED_THEMES))}.",
             lineNum=lineNum,
         )
-        return "monokai"
+        return UNSET
     return val
+
+
+def _splitQuotedPaths(val: str) -> list[str]:
+    tokens: list[str] = []
+    i = 0
+    n = len(val)
+    while i < n:
+        while i < n and val[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if val[i] in ('"', "'"):
+            quote = val[i]
+            i += 1
+            chars: list[str] = []
+            while i < n and val[i] != quote:
+                if val[i] == "\\" and i + 1 < n and val[i + 1] in (quote, "\\"):
+                    chars.append(val[i + 1])
+                    i += 2
+                else:
+                    chars.append(val[i])
+                    i += 1
+            if i >= n:
+                msg = f"unclosed {quote} quote"
+                raise ValueError(msg)
+            i += 1
+            if i < n and not val[i].isspace():
+                msg = f"expected whitespace after closing {quote} quote"
+                raise ValueError(msg)
+            tokens.append("".join(chars))
+        else:
+            start = i
+            while i < n and not val[i].isspace():
+                i += 1
+            tokens.append(val[start:i])
+    return tokens
+
+
+def parsePublishFile(key: str, val: str, lineNum: str | int | None) -> list[tuple[str, str]]:
+    try:
+        parts = _splitQuotedPaths(val)
+    except ValueError as e:
+        m.die(f"Invalid {key} metadata ({e}). Got '{val}'.", lineNum=lineNum)
+        return []
+    if len(parts) == 1:
+        src = dest = parts[0]
+    elif len(parts) == 2:
+        src, dest = parts[0], parts[1]
+    else:
+        m.die(f"{key} metadata must be '<source-path>' or '<source-path> <dest-path>'. Got '{val}'.", lineNum=lineNum)
+        return []
+    if not src:
+        m.die(f"{key} source path must not be empty. Got '{val}'.", lineNum=lineNum)
+        return []
+    destSegments = dest.replace("\\", "/").split("/")
+    if (
+        dest.startswith(("/", "\\"))
+        or bool(re.match(r"^[A-Za-z]:", dest))
+        or ".." in destSegments
+        or all(seg in ("", ".") for seg in destSegments)
+    ):
+        m.die(
+            f"{key} destination path must be a relative path within the publish bundle (no leading slash or '..'). Got '{dest}'.",
+            lineNum=lineNum,
+        )
+        return []
+    return [(src, dest)]

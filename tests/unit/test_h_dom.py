@@ -7,8 +7,17 @@ import unittest
 
 from bikeshed import h
 from bikeshed import messages as m
-from bikeshed.h.dom import DuplicatedLinkText, E, SortableLineNumber, validUrlUnit
-from bikeshed.h.tree import DocumentIndex, Element
+from bikeshed.h.dom import (
+    DuplicatedLinkText,
+    E,
+    _serializeTag,
+    _SortableLineNumber,
+    _sortableLineNumber,
+    _validUrlUnit,
+)
+from bikeshed.h.index import DocumentIndex
+from bikeshed.h.tree import Element
+from tests.unit.dom_selectors import find, findAll
 
 
 @dataclasses.dataclass
@@ -60,8 +69,8 @@ class TestCssSelectorEngine(unittest.TestCase):
 
     def assertSelectorMatches(self, selector: str, expectedTagsOrIds: list[str], *, byId: bool = False) -> None:
         """Verify indexed and unindexed `findAll` agree and match expected elements."""
-        resIndexed = h.findAll(selector, self.indexedSpec)  # type: ignore[arg-type]
-        resUnindexed = h.findAll(selector, self.unindexedSpec)  # type: ignore[arg-type]
+        resIndexed = findAll(selector, self.indexedSpec)  # type: ignore[arg-type]
+        resUnindexed = findAll(selector, self.unindexedSpec)  # type: ignore[arg-type]
         keyFn = (lambda el: el.get("id") or "") if byId else (lambda el: el.tag)
         gotIndexed = [keyFn(el) for el in resIndexed]
         gotUnindexed = [keyFn(el) for el in resUnindexed]
@@ -103,7 +112,7 @@ class TestCssSelectorEngine(unittest.TestCase):
         self.assertSelectorMatches("li:nth-child(0)", [])
         self.assertSelectorMatches("li:not(.second)", ["li", "li"])
         self.assertSelectorMatches("li:not([bs-ignore])", ["li", "li"])
-        firstLi = h.find("li:nth-child(2)", self.indexedSpec)  # type: ignore[arg-type]
+        firstLi = find("li:nth-child(2)", self.indexedSpec)  # type: ignore[arg-type]
         assert firstLi is not None
         self.assertEqual(firstLi.get("data-n"), "2")
 
@@ -114,27 +123,27 @@ class TestCssSelectorEngine(unittest.TestCase):
 
     def test_selector_list_deduplicates_and_preserves_document_order(self) -> None:
         # Order of branches is reversed relative to document order, and `.first` overlaps `li`.
-        res = h.findAll("span.deep, li.first, h2, li.first", self.indexedSpec)  # type: ignore[arg-type]
+        res = findAll("span.deep, li.first, h2, li.first", self.indexedSpec)  # type: ignore[arg-type]
         self.assertEqual([el.tag for el in res], ["h2", "li", "span"])
-        resUnindexed = h.findAll("span.deep, li.first, h2, li.first", self.unindexedSpec)  # type: ignore[arg-type]
+        resUnindexed = findAll("span.deep, li.first, h2, li.first", self.unindexedSpec)  # type: ignore[arg-type]
         self.assertEqual([el.tag for el in resUnindexed], ["h2", "li", "span"])
 
     def test_subtree_context_bounds_ancestor_matching(self) -> None:
         # Querying inside `#nested` with `div span` should match `.inner > span.deep`
         # (because `.inner` is inside `#nested`), NOT `#top` which is outside `#nested`.
-        nested = h.find("#nested", self.indexedSpec)  # type: ignore[arg-type]
+        nested = find("#nested", self.indexedSpec)  # type: ignore[arg-type]
         assert nested is not None
-        self.assertEqual(len(h.findAll("div span", nested)), 1)
-        self.assertEqual(h.findAll("#top span", nested), [])
+        self.assertEqual(len(findAll("div span", nested)), 1)
+        self.assertEqual(findAll("#top span", nested), [])
         # `root` itself can match an ancestor part of a combinator
-        self.assertEqual(len(h.findAll("#nested span", nested)), 1)
+        self.assertEqual(len(findAll("#nested span", nested)), 1)
 
     def test_unsupported_selector_emits_error_and_returns_empty(self) -> None:
         buf = io.StringIO()
         with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
-            self.assertEqual(h.findAll("div:hover", self.indexedSpec), [])  # type: ignore[arg-type]
-            self.assertEqual(h.findAll("div + p", self.indexedSpec), [])  # type: ignore[arg-type]
-            self.assertIsNone(h.find("div:unknown-pseudo", self.indexedSpec))  # type: ignore[arg-type]
+            self.assertEqual(findAll("div:hover", self.indexedSpec), [])  # type: ignore[arg-type]
+            self.assertEqual(findAll("div + p", self.indexedSpec), [])  # type: ignore[arg-type]
+            self.assertIsNone(find("div:unknown-pseudo", self.indexedSpec))  # type: ignore[arg-type]
         self.assertIn("Unsupported pseudo-class", buf.getvalue())
         self.assertIn("Unexpected character", buf.getvalue())
 
@@ -222,6 +231,90 @@ class TestIndexedQueriesAndBodyFastPath(unittest.TestCase):
         self.assertEqual([e.tag for e in hlIdx], ["pre", "code"])
         self.assertEqual([e.tag for e in hlPlain], ["pre", "code"])
 
+    def test_variadic_findByBs_findByAttr_findUnion_and_sortInDocumentOrder(self) -> None:
+        bodyHtml = """
+        <div id="d1" bs-include-if="A" data-fill-with="x">
+            <span id="s1" class="note" bs-exclude-if="B" bs-unindexed="1">one</span>
+            <if-wrapper id="w1" bs-include-if="A">two</if-wrapper>
+        </div>
+        <p id="p1" class="example" data-replace-with="y" data-unindexed="1">three</p>
+        <li id="l1" bs-attribute-info="">four</li>
+        """
+        for indexed in (True, False):
+            spec = makeSpec(bodyHtml, indexed=indexed)
+            # Prepend a new matching node to dirty the index buckets and verify ordering
+            early = Element("span", {"id": "early", "bs-exclude-if": "Z", "data-fill-with": "z"})
+            spec.body.prependChild(early)
+
+            # Variadic findByBs (ordered, unordered, single, empty, unindexed fallback)
+            self.assertEqual(
+                [e.get("id") for e in h.findByBs(spec, "bs-include-if", "bs-exclude-if")],  # type: ignore[arg-type]
+                ["early", "d1", "s1", "w1"],
+            )
+            self.assertEqual(
+                {e.get("id") for e in h.findByBs(spec, "bs-include-if", "bs-exclude-if", ordered=False)},  # type: ignore[arg-type]
+                {"early", "d1", "s1", "w1"},
+            )
+            self.assertEqual(
+                [e.get("id") for e in h.findByBs(spec, "bs-include-if", "bs-unindexed")],  # type: ignore[arg-type]
+                ["d1", "s1", "w1"],
+            )
+            self.assertEqual(h.findByBs(spec), [])  # type: ignore[arg-type]
+
+            # Variadic findByAttr (indexed + id + unindexed fallback + empty)
+            self.assertEqual(
+                [e.get("id") for e in h.findByAttr(spec, "data-fill-with", "data-replace-with")],  # type: ignore[arg-type]
+                ["early", "d1", "p1"],
+            )
+            self.assertEqual(
+                [e.get("id") for e in h.findByAttr(spec, "data-fill-with", "data-unindexed")],  # type: ignore[arg-type]
+                ["early", "d1", "p1"],
+            )
+            self.assertEqual(
+                [e.get("id") for e in h.findByAttr(spec, "id", "data-fill-with")],  # type: ignore[arg-type]
+                ["early", "d1", "s1", "w1", "p1", "l1"],
+            )
+            self.assertEqual(h.findByAttr(spec), [])  # type: ignore[arg-type]
+
+            # findUnion across tags, classes, attrs, and bsAttrs (deduplicated & ordered)
+            unionIds = [
+                e.get("id")
+                for e in h.findUnion(
+                    spec,  # type: ignore[arg-type]
+                    tags=("if-wrapper", "li"),
+                    classes=("example",),
+                    attrs=("data-fill-with",),
+                    bsAttrs=("bs-include-if", "bs-exclude-if"),
+                )
+            ]
+            self.assertEqual(unionIds, ["early", "d1", "s1", "w1", "p1", "l1"])
+            # Root Element uses the indexed path identically to Spec; subtree Element scopes to subtree
+            self.assertEqual(
+                [e.get("id") for e in h.findUnion(spec.document, tags=("if-wrapper",), bsAttrs=("bs-include-if",))],
+                ["d1", "w1"],
+            )
+            d1 = spec.body.elementChildren()[1]
+            self.assertEqual(
+                [e.get("id") for e in h.findUnion(d1, tags=("if-wrapper",), bsAttrs=("bs-exclude-if",))],
+                ["s1", "w1"],
+            )
+            self.assertEqual(h.findUnion(spec), [])  # type: ignore[arg-type]
+
+            # sortInDocumentOrder works directly and with key= on both indexed and unindexed trees
+            allEls = h.findByAttr(spec, "id", ordered=False)  # type: ignore[arg-type]
+            revEls = list(reversed(allEls))
+            self.assertEqual(
+                [e.get("id") for e in h.sortInDocumentOrder(revEls)],
+                ["early", "d1", "s1", "w1", "p1", "l1"],
+            )
+            wrapped = list(enumerate(revEls))
+            self.assertEqual(
+                [pair[1].get("id") for pair in h.sortInDocumentOrder(wrapped, key=lambda pair: pair[1])],
+                ["early", "d1", "s1", "w1", "p1", "l1"],
+            )
+            self.assertEqual(h.sortInDocumentOrder([]), [])
+            self.assertEqual(h.sortInDocumentOrder([early]), [early])
+
 
 class TestOuterInnerHtmlAndEscaping(unittest.TestCase):
     def test_innerHTML_escapes_direct_and_nested_text(self) -> None:
@@ -255,43 +348,43 @@ class TestOuterInnerHtmlAndEscaping(unittest.TestCase):
 
     def test_serializeTag_and_printNodeTree(self) -> None:
         el = Element("div", {"id": "x", "data-long": "a" * 50, "bs-lt": "foo"})
-        self.assertEqual(h.serializeTag(el, includeBs=False), f'<div data-long="{"a" * 50}" id="x">')
-        self.assertIn('bs-lt="foo"', h.serializeTag(el, includeBs=True))
-        self.assertIn("[...]", h.serializeTag(el, shortenAttrs=True))
+        self.assertEqual(_serializeTag(el, includeBs=False), f'<div data-long="{"a" * 50}" id="x">')
+        self.assertIn('bs-lt="foo"', _serializeTag(el, includeBs=True))
+        self.assertIn("[...]", _serializeTag(el, shortenAttrs=True))
         tree = h.printNodeTree(el)
         self.assertIn("<div", tree)
         self.assertIn('bs-lt="foo"', tree)
 
     def test_validUrlUnit_and_escapeUrlFrag(self) -> None:
         # ASCII allowed & disallowed
-        self.assertTrue(validUrlUnit("a"))
-        self.assertTrue(validUrlUnit("~"))
-        self.assertTrue(validUrlUnit("!"))
-        self.assertFalse(validUrlUnit(" "))
-        self.assertFalse(validUrlUnit('"'))
-        self.assertFalse(validUrlUnit("#"))
-        self.assertFalse(validUrlUnit("<"))
-        self.assertFalse(validUrlUnit("\x7f"))
+        self.assertTrue(_validUrlUnit("a"))
+        self.assertTrue(_validUrlUnit("~"))
+        self.assertTrue(_validUrlUnit("!"))
+        self.assertFalse(_validUrlUnit(" "))
+        self.assertFalse(_validUrlUnit('"'))
+        self.assertFalse(_validUrlUnit("#"))
+        self.assertFalse(_validUrlUnit("<"))
+        self.assertFalse(_validUrlUnit("\x7f"))
 
         # BMP noncharacters and surrogates
-        self.assertFalse(validUrlUnit("\ud800"))
-        self.assertFalse(validUrlUnit("\udfff"))
-        self.assertFalse(validUrlUnit("\ufdd0"))
-        self.assertFalse(validUrlUnit("\ufdef"))
-        self.assertFalse(validUrlUnit("\ufffe"))
-        self.assertFalse(validUrlUnit("\uffff"))
+        self.assertFalse(_validUrlUnit("\ud800"))
+        self.assertFalse(_validUrlUnit("\udfff"))
+        self.assertFalse(_validUrlUnit("\ufdd0"))
+        self.assertFalse(_validUrlUnit("\ufdef"))
+        self.assertFalse(_validUrlUnit("\ufffe"))
+        self.assertFalse(_validUrlUnit("\uffff"))
 
         # Regression test for Review Item 6 (`& 0xFFFF` vs `% 0xFFFF`):
         # Supplementary-plane noncharacters U+1FFFE..U+10FFFF must be rejected,
         # while U+1FFFD and U+20000 must be allowed!
         for plane in range(1, 17):
             base = plane << 16
-            self.assertFalse(validUrlUnit(chr(base | 0xFFFE)), f"U+{base | 0xFFFE:X} must be invalid")
-            self.assertFalse(validUrlUnit(chr(base | 0xFFFF)), f"U+{base | 0xFFFF:X} must be invalid")
-            self.assertTrue(validUrlUnit(chr(base | 0xFFFD)), f"U+{base | 0xFFFD:X} must be valid")
-        self.assertTrue(validUrlUnit(chr(0x1FFFD)))
-        self.assertTrue(validUrlUnit(chr(0x20000)))
-        self.assertTrue(validUrlUnit("é"))
+            self.assertFalse(_validUrlUnit(chr(base | 0xFFFE)), f"U+{base | 0xFFFE:X} must be invalid")
+            self.assertFalse(_validUrlUnit(chr(base | 0xFFFF)), f"U+{base | 0xFFFF:X} must be invalid")
+            self.assertTrue(_validUrlUnit(chr(base | 0xFFFD)), f"U+{base | 0xFFFD:X} must be valid")
+        self.assertTrue(_validUrlUnit(chr(0x1FFFD)))
+        self.assertTrue(_validUrlUnit(chr(0x20000)))
+        self.assertTrue(_validUrlUnit("é"))
 
         # escapeUrlFrag fast path and percent-encoding
         self.assertEqual(h.escapeUrlFrag("simple-frag_1.0"), "simple-frag_1.0")
@@ -299,30 +392,12 @@ class TestOuterInnerHtmlAndEscaping(unittest.TestCase):
         self.assertEqual(h.escapeUrlFrag("é"), "é")
         self.assertEqual(h.escapeUrlFrag("\U0001fffe"), "%f0%9f%bf%be")
 
-    def test_escapeCSSIdent(self) -> None:
-        self.assertEqual(h.escapeCSSIdent("foo-bar_1"), "foo-bar_1")
-        self.assertEqual(h.escapeCSSIdent("1abc"), r"\31 abc")
-        self.assertEqual(h.escapeCSSIdent("-2abc"), r"-\32 abc")
-        self.assertEqual(h.escapeCSSIdent("a:b.c"), r"a\:b\.c")
-        self.assertEqual(h.escapeCSSIdent("café"), "café")
-
-        buf = io.StringIO()
-        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
-            self.assertEqual(h.escapeCSSIdent(""), "")
-            self.assertEqual(h.escapeCSSIdent("a\x00b"), "")
-        self.assertIn("empty ident", buf.getvalue())
-        self.assertIn("NUL", buf.getvalue())
-
     def test_misc_text_and_line_helpers(self) -> None:
         self.assertEqual(h.escapeHTML("a < b & c"), "a &lt; b &amp; c")
         self.assertEqual(h.escapeAttr("""a&b'c"d"""), "a&amp;b&apos;c&quot;d")
         self.assertEqual(h.unescape("&lt;&amp;&quot;"), '<&"')
         self.assertEqual(h.foldWhitespace("a  \n\t\xa0 b"), "a b")
         self.assertEqual(h.unfixTypography("foo’s—<wbr>bar"), "foo's--bar")
-        self.assertTrue(h.emptyText(None))
-        self.assertTrue(h.emptyText("  \n ", wsAllowed=True))
-        self.assertFalse(h.emptyText(" ", wsAllowed=False))
-        self.assertTrue(h.emptyText("", wsAllowed=False))
 
         self.assertEqual(h.circledDigits(0), "⓪")
         self.assertEqual(h.circledDigits(42), "④②")
@@ -334,11 +409,18 @@ class TestOuterInnerHtmlAndEscaping(unittest.TestCase):
         parent.appendChild(child)
         self.assertEqual(h.parseLineNumber(parent), 12)
         self.assertIsNone(h.parseLineNumber(child))
+        self.assertEqual(h.contentLineOffset(parent), 11)
+        self.assertIsNone(h.contentLineOffset(child))
+        dedented = Element(
+            "pre",
+            {"bs-line-number": "10", "bs-line-number-content-adjustment": "2", "bs-parse-context": "inc.bs"},
+        )
+        self.assertEqual(h.contentLineOffset(dedented), 11)
         self.assertEqual(h.approximateLineNumber(child), "~12:4")
         self.assertEqual(child.lineNumber, "~12:4")
-        self.assertEqual(h.sortableLineNumber("~12:4"), SortableLineNumber(12, 4))
-        self.assertEqual(h.sortableLineNumber("bad"), SortableLineNumber(0, 0))
-        self.assertEqual(h.sortableLineNumber(None), SortableLineNumber(0, 0))
+        self.assertEqual(_sortableLineNumber("~12:4"), _SortableLineNumber(12, 4))
+        self.assertEqual(_sortableLineNumber("bad"), _SortableLineNumber(0, 0))
+        self.assertEqual(_sortableLineNumber(None), _SortableLineNumber(0, 0))
 
         # hashContents normalizes whitespace
         e1 = E.p("hello   \n world")
@@ -369,7 +451,7 @@ class TestLinkTextsMacrosSectionsAndIds(unittest.TestCase):
         self.assertEqual(h.firstLinkTextFromElement(dup), "dup")
 
     def test_replaceMacrosTextly(self) -> None:
-        macros = {"foo": "BAR", "year": "2026"}
+        macros = {"FOO": "BAR", "YEAR": "2026"}
         self.assertEqual(h.replaceMacrosTextly("Hello [FOO] [YEAR]!", macros, "ctx"), "Hello BAR 2026!")
         self.assertEqual(h.replaceMacrosTextly("Opt:[MISSING?]:end", macros, "ctx"), "Opt::end")
         self.assertEqual(
@@ -383,7 +465,7 @@ class TestLinkTextsMacrosSectionsAndIds(unittest.TestCase):
         self.assertEqual(out, "[UNKNOWN]")
         self.assertIn("unmatched text macro [UNKNOWN]", buf.getvalue())
 
-    def test_sectionName_and_collectLinksWithSectionNames(self) -> None:
+    def test_collectLinksWithSectionNames(self) -> None:
         spec = makeSpec(
             """
             <a id="a0">before heading</a>
@@ -395,17 +477,12 @@ class TestLinkTextsMacrosSectionsAndIds(unittest.TestCase):
             <p><a id="a3">in no-ref</a></p>
             """,
         )
-        a0 = h.find("#a0", spec)  # type: ignore[arg-type]
-        a1 = h.find("#a1", spec)  # type: ignore[arg-type]
-        a1Nested = h.find("#a1-nested", spec)  # type: ignore[arg-type]
-        a2 = h.find("#a2", spec)  # type: ignore[arg-type]
-        a3 = h.find("#a3", spec)  # type: ignore[arg-type]
+        a0 = find("#a0", spec)  # type: ignore[arg-type]
+        a1 = find("#a1", spec)  # type: ignore[arg-type]
+        a1Nested = find("#a1-nested", spec)  # type: ignore[arg-type]
+        a2 = find("#a2", spec)  # type: ignore[arg-type]
+        a3 = find("#a3", spec)  # type: ignore[arg-type]
         assert a0 and a1 and a1Nested and a2 and a3
-
-        self.assertEqual(h.sectionName(spec, a0), "Unnamed section")  # type: ignore[arg-type]
-        self.assertEqual(h.sectionName(spec, a1), "Section  One")  # type: ignore[arg-type]
-        self.assertEqual(h.sectionName(spec, a2), "Sub Section")  # type: ignore[arg-type]
-        self.assertIsNone(h.sectionName(spec, a3))  # type: ignore[arg-type]
 
         # headingLevelOfElement & relevantHeadings
         self.assertEqual(h.headingLevelOfElement(a2), "1.1")

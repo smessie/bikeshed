@@ -6,9 +6,10 @@ import unittest
 from bikeshed import InputSource, Spec, h, retrieve
 from bikeshed import messages as m
 from bikeshed.idl import ast
-from bikeshed.idl.markers import IDLUI, DebugIDLBuilder, IDLBuilder
-from bikeshed.idl.parser import IDLParser, parseArgumentListText
+from bikeshed.idl.builders import IDLBuilder
+from bikeshed.idl.parser import parseArgumentListText
 from bikeshed.idl.productions import nodesFromType
+from bikeshed.idl.queries import IDLParser
 from bikeshed.idl.tokenizer import (
     TOK_EOF,
     TOK_FLOAT,
@@ -20,6 +21,8 @@ from bikeshed.idl.tokenizer import (
     TOK_STRING,
     TokenStream,
 )
+from bikeshed.idl.validation import IDLUI, validateIDLConstructs
+from tests.unit.dom_selectors import find, findAll
 
 
 class _CaptureUI:
@@ -29,9 +32,6 @@ class _CaptureUI:
 
     def error(self, detail: str, lineNum: int | None = None) -> None:
         self.errors.append((lineNum, detail))
-
-    def warn(self, msg: str) -> None:
-        self.errors.append((None, msg))
 
     def note(self, detail: str, lineNum: int | None = None) -> None:
         self.notes.append((lineNum, detail))
@@ -291,7 +291,15 @@ class TestIdlQueriesAndNormalization(unittest.TestCase):
         )
         self.assertEqual(
             parser.normalizedMethodNames("varop(first, rest)", "Foo"),
-            ["varop(first, ...rest)"],
+            ["varop(first, ...rest)", "varop(first)"],
+        )
+        self.assertEqual(
+            parser.normalizedMethodNames("varop(first, ...rest)", "Foo"),
+            ["varop(first, ...rest)", "varop(first)"],
+        )
+        self.assertEqual(
+            parser.normalizedMethodNames("varop(long first, DOMString... rest)"),
+            ["varop(first, ...rest)", "varop(first)"],
         )
         # Unknown method fallback normalizes whitespace
         self.assertEqual(parser.normalizedMethodNames("missing( a , b )", "NoSuch"), ["missing(a, b)"])
@@ -300,6 +308,9 @@ class TestIdlQueriesAndNormalization(unittest.TestCase):
         found = parser.findMethods("Foo/op(long a, DOMString b)")
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].fullName, "Foo/op(a, b, c)")
+        # findMethods matches variadic signatures both with `...` and with typed args
+        self.assertEqual(len(parser.findMethods("Foo/varop(first, ...rest)")), 1)
+        self.assertEqual(len(parser.findMethods("Foo/varop(long first, DOMString... rest)")), 1)
 
 
 class TestIdlErrorRecoveryAndValidation(unittest.TestCase):
@@ -395,6 +406,140 @@ dictionary CycleB : CycleA { long b; };
         # Both badDirect and badCycle should fail; okOptional, okFollowed, okInherited should not
         self.assertEqual(out.count("without required members must be marked optional"), 2)
 
+    def test_partial_dictionary_merging_external_bases_and_typedefs(self) -> None:
+        parser = IDLParser(
+            """
+            dictionary BaseReq { required long a; };
+            partial dictionary BaseReq { long b; };
+
+            dictionary BaseOpt { long a; };
+            partial dictionary BaseOpt { required long b; };
+
+            partial dictionary PartialFirst { long extra; };
+            partial dictionary PartialFirst { long extra2; };
+            dictionary PartialFirst : BaseReq { long baseOnly; };
+
+            partial dictionary PartialOnly { long extMember; };
+            dictionary SubExternal : UnknownExternalBase { long local; };
+
+            dictionary PlainOpt { long x; };
+            typedef PlainOpt PlainOptAlias;
+            typedef BaseReq BaseReqAlias;
+            typedef sequence<PlainOpt> PlainOptSeq;
+            typedef CyclicA CyclicB;
+            typedef CyclicB CyclicA;
+
+            interface Host { undefined a(); };
+            partial interface Host { undefined b(); };
+            namespace Ns { undefined a(); };
+            partial namespace Ns { undefined b(); };
+            """,
+        )
+
+        # Base dictionary stays canonical in symbolTable without mutating base.members
+        baseReq = parser.symbolTable["BaseReq"]
+        assert isinstance(baseReq, ast.Dictionary)
+        self.assertFalse(baseReq.partial)
+        self.assertEqual(len(baseReq.members), 1)
+        self.assertEqual(len(baseReq.partials), 1)
+        self.assertTrue(baseReq.hasRequiredMembers(parser.symbolTable))
+        self.assertEqual(len(parser.findTypedMembers("dict-member", "b", "BaseReq")), 1)
+
+        # Partial adding a required member makes merged dictionary have required members
+        baseOpt = parser.symbolTable["BaseOpt"]
+        assert isinstance(baseOpt, ast.Dictionary)
+        self.assertTrue(baseOpt.hasRequiredMembers(parser.symbolTable))
+
+        # Partials declared before the base dictionary are transferred onto the base
+        partialFirst = parser.symbolTable["PartialFirst"]
+        assert isinstance(partialFirst, ast.Dictionary)
+        self.assertFalse(partialFirst.partial)
+        self.assertEqual(len(partialFirst.partials), 2)
+        self.assertTrue(partialFirst.hasRequiredMembers(parser.symbolTable))
+
+        # Partial-only and external-base dicts don't claim known required members,
+        # but with unknownIsRequired=True they avoid false-positive validation errors.
+        partialOnly = parser.symbolTable["PartialOnly"]
+        subExternal = parser.symbolTable["SubExternal"]
+        assert isinstance(partialOnly, ast.Dictionary) and isinstance(subExternal, ast.Dictionary)
+        self.assertFalse(partialOnly.hasRequiredMembers(parser.symbolTable))
+        self.assertTrue(partialOnly.hasRequiredMembers(parser.symbolTable, unknownIsRequired=True))
+        self.assertFalse(subExternal.hasRequiredMembers(parser.symbolTable))
+        self.assertTrue(subExternal.hasRequiredMembers(parser.symbolTable, unknownIsRequired=True))
+
+        # Partial interface/namespace do not overwrite non-partial base entries
+        host = parser.symbolTable["Host"]
+        ns = parser.symbolTable["Ns"]
+        assert isinstance(host, ast.Interface) and isinstance(ns, ast.Namespace)
+        self.assertFalse(host.partial)
+        self.assertFalse(ns.partial)
+
+        # End-to-end validation: partials, external bases, typedefs, and nested unions
+        bsText = """<pre class=metadata>
+Title: Partial Dict Validation Test
+Group: test
+Shortname: partial-dict-val
+Level: 1
+Status: LS
+ED: http://example.com/partial-dict-val
+Abstract: Testing partial dictionary merging and typedef/union unwrapping.
+Editor: Example Editor
+Date: 1970-01-01
+</pre>
+
+<pre class=idl>
+interface Consumer {
+  undefined okBaseReqWithPartial(BaseReq d);
+  undefined okPartialAddsReq(BaseOpt d);
+  undefined okPartialBeforeBase(PartialFirst d);
+  undefined okPartialOnly(PartialOnly d);
+  undefined okExternalBase(SubExternal d);
+  undefined okReqAlias(BaseReqAlias d);
+  undefined okSeqOfOpt(PlainOptSeq d);
+  undefined okCyclicTypedef(CyclicA d);
+  undefined badOptWithPartial(StillOpt bad1);
+  undefined badTypedef(PlainOptAlias bad2);
+  undefined badNestedUnion(((DOMString or PlainOpt) or long) bad3);
+};
+
+dictionary BaseReq { required long a; };
+partial dictionary BaseReq { long b; };
+
+dictionary BaseOpt { long a; };
+partial dictionary BaseOpt { required long b; };
+
+partial dictionary PartialFirst { long extra; };
+dictionary PartialFirst : BaseReq { long baseOnly; };
+
+partial dictionary PartialOnly { long extMember; };
+dictionary SubExternal : UnknownExternalBase { long local; };
+
+dictionary StillOpt { long a; };
+partial dictionary StillOpt { long b; };
+
+dictionary PlainOpt { long x; };
+typedef PlainOpt PlainOptAlias;
+typedef BaseReq BaseReqAlias;
+typedef sequence<PlainOpt> PlainOptSeq;
+typedef CyclicA CyclicB;
+typedef CyclicB CyclicA;
+</pre>
+"""
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            doc = Spec(
+                inputSource=InputSource.StringInputSource(bsText, sourceName="<partial-dict-test>"),
+                fileRequester=retrieve.DataFileRequester(fileType="readonly"),
+                testing=True,
+            )
+            doc.preprocess()
+            doc.close()
+        out = buf.getvalue()
+        self.assertEqual(out.count("without required members must be marked optional"), 3)
+        self.assertIn('Dictionary argument "bad1"', out)
+        self.assertIn('Dictionary argument "bad2"', out)
+        self.assertIn('Dictionary argument "bad3"', out)
+
 
 class TestIdlBuildersAndProductions(unittest.TestCase):
     def test_idl_builder_putforwards_legacywindowalias_deprecated_ctor_and_comments(self) -> None:
@@ -416,9 +561,11 @@ partial interface Host {
 
         # Lossless text preservation (aside from leading whitespace stripping)
         self.assertEqual(container.textContent(), src.lstrip())
-        # Deprecated [Constructor] recorded an error
-        self.assertEqual(len(builder.errors), 1)
-        self.assertIn("[Constructor] extended attribute (on Host) is deprecated", builder.errors[0][0])
+        # Deprecated [Constructor] diagnosed by validateIDLConstructs()
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            validateIDLConstructs(parser.constructs, symbolTable=parser.symbolTable, ui=None)
+        self.assertIn("[Constructor] extended attribute (on Host) is deprecated", buf.getvalue())
 
         # [PutForwards=value] links to Target/value (nullable suffix stripped)
         links = h.findByTag(container, "a")
@@ -428,7 +575,7 @@ partial interface Host {
         self.assertEqual(putForwardsLinks[0].get("bs-link-for"), "Target")
 
         # [LegacyWindowAlias] emits <idl bs-idl-type=interface> for both AliasA and AliasB
-        aliasEls = [el for el in builder.idlElements if el.textContent() in ("AliasA", "AliasB")]
+        aliasEls = [el for el in container.iterElements("idl") if el.textContent() in ("AliasA", "AliasB")]
         self.assertEqual(len(aliasEls), 2)
         self.assertTrue(all(el.get("bs-idl-type") == "interface" for el in aliasEls))
 
@@ -437,18 +584,116 @@ partial interface Host {
         self.assertEqual(len(partialHostLinks), 1)
         self.assertEqual(partialHostLinks[0].get("data-link-type"), "interface")
 
-    def test_debug_builder_wraps_constructs_types_keywords_and_preserves_text(self) -> None:
-        src = "interface Foo {\n  readonly attribute unsigned long? count;\n  undefined go((DOMString or ArrayBuffer) x);\n};\n"
-        parser = IDLParser(src)
-        container = h.Element("pre")
-        DebugIDLBuilder().buildInto(container, parser)
-        self.assertEqual(container.textContent(), src)
-        html = h.innerHTML(container)
-        self.assertIn("<construct-interface>", html)
-        self.assertIn('<primitive for="attribute" idltype="unsigned long">', html)
-        self.assertIn('<string for="argument" idltype="DOMString">', html)
-        self.assertIn('<buffer for="argument" idltype="ArrayBuffer">', html)
-        self.assertIn('<keyword idltype="argument">or</keyword>', html)
+        # Bare `stringifier;` emits <a> link to `stringification behavior` for Host (not <idl>)
+        stringifierLinks = [a for a in links if a.textContent() == "stringifier"]
+        self.assertEqual(len(stringifierLinks), 1)
+        self.assertEqual(stringifierLinks[0].get("data-link-type"), "dfn")
+        self.assertEqual(stringifierLinks[0].get("bs-link-for"), "Host")
+        self.assertEqual(stringifierLinks[0].get("bs-lt"), "stringification behavior")
+
+    def test_unnamed_stringifier_requires_dfn_and_variadic_extattr_normalName(self) -> None:
+        # ExtendedAttribute.normalName & methodNames preserve `...` and emit optional/variadic arity variants
+        parser = IDLParser(
+            """
+            [Constructor(long... nums),
+             LegacyFactoryFunction=Make(DOMString head, long... rest),
+             LegacyFactoryFunction=Audio(optional DOMString src),
+             LegacyFactoryFunction=MakeEmpty()]
+            interface VariadicHost {};
+            """,
+        )
+        iface = parser.constructs[0]
+        assert isinstance(iface, ast.Interface)
+        self.assertEqual(
+            [ctor.normalName for ctor in iface.constructors],
+            ["VariadicHost(...nums)", "Make(head, ...rest)", "Audio(src)", "MakeEmpty()"],
+        )
+        self.assertEqual(
+            [ctor.methodNames for ctor in iface.constructors],
+            [
+                ["VariadicHost(...nums)", "VariadicHost()"],
+                ["Make(head, ...rest)", "Make(head)"],
+                ["Audio(src)", "Audio()"],
+                ["MakeEmpty()"],
+            ],
+        )
+
+        # Indirect builder emits all constructor linking texts on `<idl>` for LegacyFactoryFunction
+        indirectPre = h.Element("pre")
+        indirectBuilder = IDLBuilder()
+        indirectBuilder.buildInto(indirectPre, parser)
+        ctorSpecs = {
+            el.textContent(): el.get("bs-lt")
+            for el in indirectPre.iterElements("idl")
+            if el.get("bs-idl-type") == "constructor"
+        }
+        self.assertEqual(ctorSpecs["Make"], "Make(head, ...rest)|Make(head)")
+        self.assertEqual(ctorSpecs["Audio"], "Audio(src)|Audio()")
+        self.assertEqual(ctorSpecs["MakeEmpty"], "MakeEmpty()")
+
+        # End-to-end: unnamed `stringifier;` / `stringifier DOMString ();` require a manual
+        # `<dfn for=...>stringification behavior</dfn>` (and don't mangle its `data-lt`),
+        # named `stringifier attribute` still auto-defines `<dfn id="...-stringification-behavior">`,
+        # and `[LegacyFactoryFunction]` exposes optional/variadic arity linking texts.
+        bsText = """<pre class=metadata>
+Title: Stringifier Behavior Test
+Group: test
+Shortname: stringifier-test
+Level: 1
+Status: LS
+ED: http://example.com/stringifier-test
+Abstract: Testing unnamed vs named stringifier markup and LegacyFactoryFunction variants.
+Editor: Example Editor
+Date: 1970-01-01
+</pre>
+
+<pre class=idl>
+[LegacyFactoryFunction=Audio(optional DOMString src),
+ LegacyFactoryFunction=Make(DOMString head, long... rest)]
+interface HasDfn {
+  stringifier;
+};
+interface MissingDfn {
+  stringifier;
+};
+interface UnnamedOpMissing {
+  stringifier DOMString ();
+};
+interface NamedAttr {
+  stringifier attribute DOMString label;
+};
+</pre>
+
+The <dfn for=HasDfn>stringification behavior</dfn> returns "ok".
+Call {{Audio()}}, {{Audio(src)}}, {{Make(head)}}, or {{Make(head, ...rest)}}.
+"""
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            doc = Spec(
+                inputSource=InputSource.StringInputSource(bsText, sourceName="<stringifier-test>"),
+                fileRequester=retrieve.DataFileRequester(fileType="readonly"),
+                testing=True,
+            )
+            doc.preprocess()
+            html = doc.serialize() or ""
+            doc.close()
+        out = buf.getvalue()
+        # MissingDfn and UnnamedOpMissing must fail with broken link errors for `stringification behavior`
+        self.assertIn("No 'dfn' refs found for 'stringification behavior' with for='['MissingDfn']'", out)
+        self.assertIn("No 'dfn' refs found for 'stringification behavior' with for='['UnnamedOpMissing']'", out)
+        self.assertNotIn("HasDfn", out)
+        self.assertNotIn("NamedAttr", out)
+        self.assertNotIn("Audio", out)
+        self.assertNotIn("Make", out)
+        # HasDfn's manual dfn must not have its data-lt mangled to "stringificationbehavior"
+        self.assertNotIn("stringificationbehavior", html)
+        self.assertIn('href="#hasdfn-stringification-behavior"', html)
+        # NamedAttr still auto-defines its stringification behavior dfn
+        self.assertIn('id="NamedAttr-stringification-behavior"', html)
+        # LegacyFactoryFunction optional/variadic arity variants all link cleanly
+        self.assertIn('href="#dom-hasdfn-audio">Audio()</a>', html)
+        self.assertIn('href="#dom-hasdfn-make">Make(head)</a>', html)
+        self.assertIn('href="#dom-hasdfn-make">Make(head, ...rest)</a>', html)
 
     def test_nodesFromType_covers_all_type_shapes(self) -> None:
         parser = IDLParser(
@@ -478,15 +723,18 @@ partial interface Host {
         self.assertIn(">Window</a>, ", rendered[5])
         self.assertIn(">Custom</a>=Val", rendered[5])
 
-    def test_idlui_direct_and_legacy_message_formatting(self) -> None:
+    def test_idlui_buffered_message_formatting(self) -> None:
         ui = IDLUI(lineStart=10, parseContext="test.bs", buffered=True)
         ui.error("bad token", 3)
-        ui.note("legacy", 4)
-        ui.warn("IDL SYNTAX ERROR LINE: 5 - expected ';'\n")
+        ui.note("context note", 4)
+        ui.note("no line")
         self.assertEqual(len(ui.messages), 3)
-        self.assertEqual(ui.messages[0][1].lineNum, "13 of test.bs")
-        self.assertEqual(ui.messages[1][1].lineNum, "14 of test.bs")
-        self.assertEqual(ui.messages[2][1].lineNum, "15 of test.bs")
+        self.assertTrue(ui.messages[0].isError)
+        self.assertEqual(ui.messages[0].opts.lineNum, "13 of test.bs")
+        self.assertFalse(ui.messages[1].isError)
+        self.assertEqual(ui.messages[1].opts.lineNum, "14 of test.bs")
+        self.assertFalse(ui.messages[2].isError)
+        self.assertIsNone(ui.messages[2].opts.lineNum)
 
     def test_indexed_queries_nullable_and_default_value_text(self) -> None:
         parser = IDLParser(
@@ -542,6 +790,58 @@ partial interface Host {
         self.assertEqual(len(parser.findMethods("Alpha/ping()")), 2)
         self.assertEqual(parser.normalizedMethodNames("ping(a, b)", "Alpha"), ["ping(a, b)", "ping(a)"])
 
+        # Trailing unconsumed tokens after a typed argument list fail and report an error
+        ui = _CaptureUI()
+        self.assertIsNone(parseArgumentListText("long a extra garbage", ui=ui))
+        self.assertIsNone(parseArgumentListText("long a, optional DOMString b;", ui=ui))
+        self.assertEqual(len(ui.errors), 2)
+        self.assertIn("extra garbage", ui.errors[0][1])
+        self.assertIn(";", ui.errors[1][1])
+
+        # End-to-end: trailing junk in <dfn method> and argumentdef tables flags an error
+        bsText = """<pre class=metadata>
+Title: Trailing Arglist Test
+Group: test
+Shortname: trailing-arglist
+Level: 1
+Status: LS
+ED: http://example.com/trailing-arglist
+Abstract: Testing trailing tokens in method argument lists.
+Editor: Example Editor
+Date: 1970-01-01
+</pre>
+
+<pre class=idl>
+interface Foo {
+  undefined bar(long a);
+};
+</pre>
+
+<dfn method for=Foo>bar(long a extra garbage)</dfn>
+
+<table class=argumentdef data-dfn-for="Foo/bar(long a junk)">
+ <tbody>
+  <tr>
+   <td>a
+   <td>
+   <td>
+   <td>
+   <td>desc
+</table>
+"""
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything"):
+            doc = Spec(
+                inputSource=InputSource.StringInputSource(bsText, sourceName="<trailing-arglist-test>"),
+                fileRequester=retrieve.DataFileRequester(fileType="readonly"),
+                testing=True,
+            )
+            doc.preprocess()
+            doc.close()
+        out = buf.getvalue()
+        self.assertIn('Unexpected trailing tokens in WebIDL argument list: "extra garbage"', out)
+        self.assertIn('Unexpected trailing tokens in WebIDL argument list: "junk"', out)
+
     def test_exact_line_numbers_across_idl_errors_and_lints(self) -> None:
         body = """<pre class=idl>
 interface GoodHolder {
@@ -569,7 +869,7 @@ interface ScriptIface {
 """
         doc, console = _preprocessSpec(body, extraMeta="Complain About: missing-exposed yes")
         with doc:
-            pre1 = h.find("pre.idl", doc)
+            pre1 = find("pre.idl", doc)
             assert pre1 is not None
             base = h.parseLineNumber(pre1)
             assert base is not None
@@ -624,7 +924,7 @@ dictionary SampleInit {
         self.assertEqual(console, "")
         with doc:
             # attribute-info / dict-member-info filled from AST (including stripped [EnforceRange])
-            dts = h.findAll("#sample-members > dt", doc)
+            dts = findAll("#sample-members > dt", doc)
             sizeInfo = h.outerHTML(dts[0])
             self.assertIn("unsigned long", sizeInfo)
             self.assertIn(", readonly", sizeInfo)
@@ -637,9 +937,9 @@ dictionary SampleInit {
             self.assertIn("defaulting to <code>[]</code>", tagsInfo)
 
             # WebIDL built-in fast path resolves DOMString/boolean to webidl, while <pre class=anchors> overrides byte
-            domStrLink = h.find('pre.idl a[href="https://webidl.spec.whatwg.org/#idl-DOMString"]', doc)
+            domStrLink = find('pre.idl a[href="https://webidl.spec.whatwg.org/#idl-DOMString"]', doc)
             self.assertIsNotNone(domStrLink)
-            byteLink = h.find('pre.idl a[href="https://example.com/custom-byte"]', doc)
+            byteLink = find('pre.idl a[href="https://example.com/custom-byte"]', doc)
             self.assertIsNotNone(byteLink)
 
             # Manual local dfns must not produce duplicate Ref entries in localRefs
@@ -654,13 +954,13 @@ dictionary SampleInit {
             self.assertIn("act(x, flag)", doc.refs.localRefs.refs)
 
             # IDL Index cloned detached with <dfn> -> <a href="#..."> and IDs stripped
-            idlIndex = h.find("#idl-index", doc)
+            idlIndex = find("#idl-index", doc)
             assert idlIndex is not None
             idlIndexPre = idlIndex.nextSiblingElement()
             assert idlIndexPre is not None and idlIndexPre.tag == "pre"
-            self.assertEqual(h.findAll("dfn", idlIndexPre), [])
+            self.assertEqual(findAll("dfn", idlIndexPre), [])
             self.assertEqual(h.findByAttr(idlIndexPre, "id"), [])
-            self.assertIsNotNone(h.find('a[href="#sample"]', idlIndexPre))
+            self.assertIsNotNone(find('a[href="#sample"]', idlIndexPre))
 
             # collectSyntaxHighlightables skips auto-generated IDL <code> descendants
             highlightables = h.collectSyntaxHighlightables(doc.body)
@@ -668,3 +968,35 @@ dictionary SampleInit {
                 if el.tag == "code" and el.parent is not None and el.parent.parent is not None:
                     gp = el.parent.parent
                     self.assertFalse(gp.tag in ("pre", "xmp") and gp.hasClass("idl"))
+
+    def test_manually_filled_attribute_info_does_not_abort_later_spans(self) -> None:
+        body = """
+<xmp class=idl>
+[Exposed=Window]
+interface Sample {
+  readonly attribute unsigned long size;
+  attribute DOMString name;
+};
+
+dictionary SampleInit {
+  boolean enabled = true;
+};
+</xmp>
+
+<dl id=members>
+  <dt><dfn attribute for=Sample>size</dfn>, <span attribute-info for="Sample/size">custom info</span></dt>
+  <dd>The size.</dd>
+  <dt><dfn attribute for=Sample>name</dfn></dt>
+  <dd>The name.</dd>
+  <dt><dfn dict-member for=SampleInit>enabled</dfn></dt>
+  <dd>Whether enabled.</dd>
+</dl>
+"""
+        doc, console = _preprocessSpec(body)
+        self.assertEqual(console, "")
+        with doc:
+            dts = findAll("#members > dt", doc)
+            self.assertIn("custom info", dts[0].textContent())
+            self.assertNotIn("unsigned long", dts[0].textContent())
+            self.assertIn("of type DOMString", dts[1].textContent())
+            self.assertIn("of type boolean, defaulting to true", dts[2].textContent())

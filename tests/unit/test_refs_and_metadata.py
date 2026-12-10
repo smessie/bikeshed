@@ -8,14 +8,17 @@ import tempfile
 import unittest
 from collections import defaultdict
 
-from bikeshed import config, doctypes, metadata, retrieve, t
+from bikeshed import config, doctypes, h, metadata, retrieve, t
 from bikeshed import messages as m
+from bikeshed.idl.builders import NewIdlDfn
 from bikeshed.metadata import joins, parsers
-from bikeshed.refs import Ref
+from bikeshed.refs import Ref, ReferenceManager
+from bikeshed.refs import index as refIndex
 from bikeshed.refs import source as refSource
 from bikeshed.refs import utils as refUtils
 from bikeshed.refs.utils import LinkFailure
 from bikeshed.stringEnum import StringEnum
+from bikeshed.unset import UNSET
 
 
 class TestRefAndRefUtils(unittest.TestCase):
@@ -281,7 +284,7 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
                 "",
             ],
         )
-        bulk = refSource.decodeAnchors(raw)
+        bulk = refIndex.decodeAnchors(raw)
         self.assertEqual(len(bulk["alpha"]), 2)
         self.assertEqual(len(bulk["beta"]), 1)
         self.assertEqual(bulk["alpha"][0].for_, ["Ctx"])
@@ -364,11 +367,11 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
                 fh.write(rawSpecial)
 
             dataPath = os.path.join(tmpdir, "anchors.data")
-            idxPath = os.path.join(tmpdir, "anchors.idx")
-            numKeys, numEntries = refSource.mergeAnchorDirToIndexed(anchorsDir, dataPath, idxPath)
+            idxPath = os.path.join(tmpdir, "anchors.data.idx")
+            numKeys, numEntries = refIndex.mergeAnchorDirToIndexed(anchorsDir, dataPath, idxPath)
             self.assertEqual((numKeys, numEntries), (3, 4))
 
-            store = refSource.IndexedAnchorStore(dataPath, idxPath)
+            store = refIndex.IndexedAnchorStore(dataPath, idxPath)
             try:
                 alphas = store.decodeRefs("alpha")
                 self.assertEqual(len(alphas), 2)
@@ -387,15 +390,15 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
             # Empty store must not fail on 0-byte anchors.data
             emptyData = os.path.join(tmpdir, "empty.data")
             emptyIdx = os.path.join(tmpdir, "empty.idx")
-            self.assertEqual(refSource.writeIndexedAnchors({}, emptyData, emptyIdx), (0, 0))
-            emptyStore = refSource.IndexedAnchorStore(emptyData, emptyIdx)
+            self.assertEqual(refIndex.writeIndexedAnchors({}, emptyData, emptyIdx), (0, 0))
+            emptyStore = refIndex.IndexedAnchorStore(emptyData, emptyIdx)
             try:
                 self.assertEqual(emptyStore.decodeRefs("alpha"), [])
                 self.assertEqual(dict(emptyStore.decodeAll()), {})
             finally:
                 emptyStore.close()
 
-        # Verify RefSource works end-to-end against readonly anchors.data + anchors.idx
+        # Verify RefSource works end-to-end against readonly anchors.data + anchors.data.idx
         roReq = retrieve.DataFileRequester(fileType="readonly")
         rs = refSource.RefSource("foreign", fileRequester=roReq)
         try:
@@ -419,7 +422,7 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             # Pretty-printed JSON with non-ASCII keys, escaped quotes, and empty value
             forsPath = os.path.join(tmpdir, "fors.json")
-            forsIdx = os.path.join(tmpdir, "fors.idx")
+            forsIdx = f"{forsPath}.idx"
             forsData = {
                 "Document": ["createElement", "body"],
                 "café": ["espresso"],
@@ -428,9 +431,9 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
             }
             with open(forsPath, "w", encoding="utf-8") as fh:
                 json.dump(forsData, fh, indent=2, ensure_ascii=False)
-            self.assertEqual(refSource.buildJsonObjectIndex(forsPath, forsIdx), 4)
+            self.assertEqual(refIndex.buildJsonObjectIndex(forsPath, forsIdx), 4)
 
-            store = refSource.IndexedJsonStore(forsPath, forsIdx)
+            store = refIndex.IndexedJsonStore(forsPath, forsIdx)
             try:
                 for k, v in forsData.items():
                     self.assertEqual(store.get(k), v)
@@ -444,8 +447,8 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
             emptyIdx = os.path.join(tmpdir, "empty.idx")
             with open(emptyJson, "w", encoding="utf-8") as fh:
                 fh.write("{}")
-            self.assertEqual(refSource.buildJsonObjectIndex(emptyJson, emptyIdx), 0)
-            emptyStore = refSource.IndexedJsonStore(emptyJson, emptyIdx)
+            self.assertEqual(refIndex.buildJsonObjectIndex(emptyJson, emptyIdx), 0)
+            emptyStore = refIndex.IndexedJsonStore(emptyJson, emptyIdx)
             try:
                 self.assertIsNone(emptyStore.get("anything"))
             finally:
@@ -456,16 +459,16 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
             dupIdx = os.path.join(tmpdir, "dup.idx")
             with open(dupJson, "w", encoding="utf-8") as fh:
                 fh.write('{"a": [1], "a": [2]}')
-            self.assertEqual(refSource.buildJsonObjectIndex(dupJson, dupIdx), 1)
-            dupStore = refSource.IndexedJsonStore(dupJson, dupIdx)
+            self.assertEqual(refIndex.buildJsonObjectIndex(dupJson, dupIdx), 1)
+            dupStore = refIndex.IndexedJsonStore(dupJson, dupIdx)
             try:
                 self.assertEqual(dupStore.get("a"), [2])
             finally:
                 dupStore.close()
 
-            # Stale index (size mismatch after editing JSON) falls back cleanly in RefSource
+            # Stale index (size mismatch after editing JSON) auto-rebuilds in place in RefSource
             methodsPath = os.path.join(tmpdir, "methods.json")
-            methodsIdx = os.path.join(tmpdir, "methods.idx")
+            methodsIdx = f"{methodsPath}.idx"
             methodsData = {
                 "foo()": {
                     "foo(bar)": {"args": ["bar"], "for": ["Interface"], "shortname": "spec"},
@@ -473,7 +476,7 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
             }
             with open(methodsPath, "w", encoding="utf-8") as fh:
                 json.dump(methodsData, fh, indent=2)
-            self.assertEqual(refSource.buildJsonObjectIndex(methodsPath, methodsIdx), 1)
+            self.assertEqual(refIndex.buildJsonObjectIndex(methodsPath, methodsIdx), 1)
 
             # Mutate JSON files to invalidate the cached dataSize in *.idx
             forsData["Document"] = ["updatedTerm"]
@@ -484,7 +487,7 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
                 json.dump(methodsData, fh, indent=2)
 
             with self.assertRaises(ValueError):
-                refSource.IndexedJsonStore(forsPath, forsIdx)
+                refIndex.IndexedJsonStore(forsPath, forsIdx)
 
             staleRs = refSource.RefSource("foreign", fileRequester=DirRequester(tmpdir))
             try:
@@ -495,25 +498,88 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
                 self.assertIsNotNone(mv)
                 assert mv is not None
                 self.assertEqual(sorted(mv.variants.keys()), ["foo(bar)", "foo(bar, baz)"])
+                # Both stores were rebuilt in place rather than falling back to eager JSON loading
+                self.assertIsNotNone(staleRs._forsStore)  # pylint: disable=protected-access
+                self.assertIsNotNone(staleRs._methodsStore)  # pylint: disable=protected-access
             finally:
                 staleRs.close()
 
-            # Unindexed higher-priority directory must not fall through to an indexed fallback
+            # Same-size edit with newer mtime raises StaleIndexMtimeError and triggers auto-rebuild
+            sameSizePath = os.path.join(tmpdir, "same.json")
+            sameSizeIdx = os.path.join(tmpdir, "same.idx")
+            with open(sameSizePath, "w", encoding="utf-8") as fh:
+                fh.write('{"k": ["aaa"]}')
+            self.assertEqual(refIndex.buildJsonObjectIndex(sameSizePath, sameSizeIdx), 1)
+            with open(sameSizePath, "w", encoding="utf-8") as fh:
+                fh.write('{"k": ["bbb"]}')
+            # Ensure data file mtime is strictly newer than the index file
+            idxMtime = os.stat(sameSizeIdx).st_mtime_ns
+            os.utime(sameSizePath, ns=(idxMtime + 10_000_000_000, idxMtime + 10_000_000_000))
+            with self.assertRaises(refIndex.StaleIndexMtimeError):
+                refIndex.IndexedJsonStore(sameSizePath, sameSizeIdx)
+            # Rebuilding handles future source mtimes cleanly so reopening succeeds
+            self.assertEqual(refIndex.buildJsonObjectIndex(sameSizePath, sameSizeIdx), 1)
+            rebuiltSame = refIndex.IndexedJsonStore(sameSizePath, sameSizeIdx)
+            try:
+                self.assertEqual(rebuiltSame.get("k"), ["bbb"])
+            finally:
+                rebuiltSame.close()
+
+            # Higher-priority directory without *.idx auto-builds local *.idx and must not fall through to fallback
             overrideDir = os.path.join(tmpdir, "override")
             os.makedirs(overrideDir)
-            with open(os.path.join(overrideDir, "fors.json"), "w", encoding="utf-8") as fh:
+            overrideFors = os.path.join(overrideDir, "fors.json")
+            overrideForsIdx = f"{overrideFors}.idx"
+            overrideMethods = os.path.join(overrideDir, "methods.json")
+            overrideMethodsIdx = f"{overrideMethods}.idx"
+            with open(overrideFors, "w", encoding="utf-8") as fh:
                 fh.write('{"Override": ["x"]}')
-            with open(os.path.join(overrideDir, "methods.json"), "w", encoding="utf-8") as fh:
+            with open(overrideMethods, "w", encoding="utf-8") as fh:
                 fh.write("{}")
             roReq = retrieve.DataFileRequester(fileType="readonly")
             shadowRs = refSource.RefSource("foreign", fileRequester=DirRequester(overrideDir, fallback=roReq))
             try:
-                self.assertFalse(shadowRs.initIndexedFors())
-                self.assertFalse(shadowRs.initIndexedMethods())
+                self.assertTrue(shadowRs.initIndexedFors())
+                self.assertTrue(shadowRs.initIndexedMethods())
+                # Lazy: *.idx files are not built until first lookup
+                self.assertFalse(os.path.exists(overrideForsIdx))
+                self.assertFalse(os.path.exists(overrideMethodsIdx))
+                self.assertEqual(shadowRs.fetchFors("Override"), ["x"])
+                self.assertEqual(shadowRs.fetchFors("Document"), [])
+                self.assertIsNone(shadowRs.fetchMethod("appendChild()"))
+                self.assertTrue(os.path.isfile(overrideForsIdx))
+                self.assertTrue(os.path.isfile(overrideMethodsIdx))
             finally:
                 shadowRs.close()
 
-        # Verify RefSource works end-to-end against readonly fors.idx and methods.idx
+            # Unwritable directory: missing *.idx falls back to full JSON; readonly mtime-only mismatch still uses mmap
+            from unittest import mock  # noqa: PLC0415
+
+            os.remove(overrideForsIdx)
+            fallbackRs = refSource.RefSource("foreign", fileRequester=DirRequester(overrideDir, fallback=roReq))
+            try:
+                self.assertTrue(fallbackRs.initIndexedFors())
+                with mock.patch.object(refSource, "buildJsonObjectIndex", side_effect=PermissionError("ro")):
+                    self.assertEqual(fallbackRs.fetchFors("Override"), ["x"])
+                self.assertIsNone(fallbackRs._forsStore)  # pylint: disable=protected-access
+            finally:
+                fallbackRs.close()
+
+            # Rebuild overrideForsIdx, then make its mtime older than overrideFors (same size)
+            self.assertEqual(refIndex.buildJsonObjectIndex(overrideFors, overrideForsIdx), 1)
+            dataMtime = os.stat(overrideFors).st_mtime_ns
+            os.utime(overrideForsIdx, ns=(dataMtime - 10_000_000_000, dataMtime - 10_000_000_000))
+            roMtimeRs = refSource.RefSource("foreign", fileRequester=DirRequester(overrideDir))
+            try:
+                self.assertTrue(roMtimeRs.initIndexedFors())
+                with mock.patch.object(refSource, "buildJsonObjectIndex", side_effect=PermissionError("ro")):
+                    self.assertEqual(roMtimeRs.fetchFors("Override"), ["x"])
+                # Under readonly requester, valid size+header index is retained despite mtime drift
+                self.assertIsNotNone(roMtimeRs._forsStore)  # pylint: disable=protected-access
+            finally:
+                roMtimeRs.close()
+
+        # Verify RefSource works end-to-end against readonly fors.json.idx and methods.json.idx
         roReq = retrieve.DataFileRequester(fileType="readonly")
         rs = refSource.RefSource("foreign", fileRequester=roReq)
         try:
@@ -609,19 +675,19 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
             )
             written = updateCrossRefs.writeAnchorsFile(sampleAnchors, tmpdir)
             dataPath = os.path.join(tmpdir, "anchors.data")
-            idxPath = os.path.join(tmpdir, "anchors.idx")
+            idxPath = os.path.join(tmpdir, "anchors.data.idx")
             self.assertEqual(written, {dataPath, idxPath})
 
-            # Rebuilding anchors.idx from anchors.data produces byte-identical output
+            # Rebuilding anchors.data.idx from anchors.data produces byte-identical output
             with open(idxPath, "rb") as fh:
                 origIdxBytes = fh.read()
             rebuiltIdxPath = os.path.join(tmpdir, "rebuilt.idx")
-            self.assertEqual(refSource.buildAnchorIndex(dataPath, rebuiltIdxPath), (3, 4))
+            self.assertEqual(refIndex.buildAnchorIndex(dataPath, rebuiltIdxPath), (3, 4))
             with open(rebuiltIdxPath, "rb") as fh:
                 self.assertEqual(fh.read(), origIdxBytes)
             os.remove(rebuiltIdxPath)
 
-            store = refSource.IndexedAnchorStore(dataPath, idxPath)
+            store = refIndex.IndexedAnchorStore(dataPath, idxPath)
             try:
                 fooRefs = store.decodeRefs("foobar")
                 self.assertEqual(len(fooRefs), 2)
@@ -638,10 +704,10 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
                 fh.write("b\nb\ndfn\ns\ns\n1\ncurrent\nu2\n1\n1\n-\n")
                 fh.write("a\na\ndfn\ns\ns\n1\ncurrent\nu3\n1\n1\n-\n")
             with self.assertRaisesRegex(ValueError, "Non-contiguous"):
-                refSource.buildAnchorIndex(badAnchors, os.path.join(tmpdir, "bad.idx"))
+                refIndex.buildAnchorIndex(badAnchors, os.path.join(tmpdir, "bad.idx"))
             os.remove(badAnchors)
 
-            # Missing anchors.idx next to anchors.data is rebuilt transparently by RefSource
+            # Missing anchors.data.idx next to anchors.data is rebuilt transparently by RefSource
             os.remove(idxPath)
             autoRs = refSource.RefSource("foreign", fileRequester=DirRequester(tmpdir))
             try:
@@ -664,8 +730,8 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
                 fh.write("legacy\n")
 
             updateManifest.ensureLocalIndices(tmpdir, updatedRelPaths={"fors.json", "methods.json"})
-            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "fors.idx")))
-            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "methods.idx")))
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "fors.json.idx")))
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "methods.json.idx")))
 
             mf = updateManifest.createManifest(tmpdir)
             self.assertEqual(set(mf.entries.keys()), {"anchors.data", "fors.json", "methods.json"})
@@ -676,9 +742,9 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
                     dataPath,
                     idxPath,
                     forsPath,
-                    os.path.join(tmpdir, "fors.idx"),
+                    os.path.join(tmpdir, "fors.json.idx"),
                     methodsPath,
-                    os.path.join(tmpdir, "methods.idx"),
+                    os.path.join(tmpdir, "methods.json.idx"),
                 },
                 "biblio": None,
                 "caniuse": None,
@@ -689,8 +755,8 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
             self.assertFalse(os.path.exists(legacyFile))
             self.assertFalse(os.path.exists(legacyDir))
             self.assertTrue(os.path.isfile(idxPath))
-            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "fors.idx")))
-            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "methods.idx")))
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "fors.json.idx")))
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "methods.json.idx")))
 
             # updateByManifest migrates from legacy anchors/ to anchors.data and builds local *.idx files
             migDir = os.path.join(tmpdir, "migrate")
@@ -736,9 +802,9 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
             self.assertIsNotNone(resManifest)
             self.assertFalse(os.path.exists(oldAnchorFile))
             self.assertFalse(os.path.exists(os.path.join(migDir, "anchors")))
-            self.assertTrue(os.path.isfile(os.path.join(migDir, "anchors.idx")))
-            self.assertTrue(os.path.isfile(os.path.join(migDir, "fors.idx")))
-            self.assertTrue(os.path.isfile(os.path.join(migDir, "methods.idx")))
+            self.assertTrue(os.path.isfile(os.path.join(migDir, "anchors.data.idx")))
+            self.assertTrue(os.path.isfile(os.path.join(migDir, "fors.json.idx")))
+            self.assertTrue(os.path.isfile(os.path.join(migDir, "methods.json.idx")))
 
             migRs = refSource.RefSource("foreign", fileRequester=DirRequester(migDir))
             try:
@@ -753,7 +819,7 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
     def test_build_anchor_index_crlf(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             dataPath = os.path.join(tmpdir, "anchors.data")
-            idxPath = os.path.join(tmpdir, "anchors.idx")
+            idxPath = os.path.join(tmpdir, "anchors.data.idx")
             crlfPayload = "".join(
                 [
                     "foobar\r\nFooBar\r\ndfn\r\nspec-1\r\nspec\r\n1\r\ncurrent\r\nhttps://example.com/#1\r\n1\r\n1\r\nCtx\r\n-\r\n",
@@ -764,8 +830,8 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
             with open(dataPath, "wb") as fh:
                 fh.write(crlfPayload.encode("utf-8"))
 
-            self.assertEqual(refSource.buildAnchorIndex(dataPath, idxPath), (2, 3))
-            store = refSource.IndexedAnchorStore(dataPath, idxPath)
+            self.assertEqual(refIndex.buildAnchorIndex(dataPath, idxPath), (2, 3))
+            store = refIndex.IndexedAnchorStore(dataPath, idxPath)
             try:
                 fooRefs = store.decodeRefs("foobar")
                 self.assertEqual(len(fooRefs), 2)
@@ -858,40 +924,39 @@ class TestMetadataParsersJoinsAndIndent(unittest.TestCase):
             ("warning-commit", "https://new", "abc123", "https://old"),
         )
 
-        # Invalid values log errors and return None
+        # Invalid values log errors and return UNSET
         buf = io.StringIO()
         with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
-            self.assertIsNone(parsers.parseBoolean("K", "wat", 1))
-            self.assertIsNone(parsers.parseDate("Date", "not-a-date", 1))
-            self.assertIsNone(parsers.parseFixedList("K", "baz", ["foo", "bar"], 1))
+            self.assertIs(parsers.parseBoolean("K", "wat", 1), UNSET)
+            self.assertIs(parsers.parseDate("Date", "not-a-date", 1), UNSET)
+            self.assertIs(parsers.parseFixedList("K", "baz", ["foo", "bar"], 1), UNSET)
         self.assertIn("true/false", buf.getvalue())
         self.assertIn("YYYY-MM-DD", buf.getvalue())
 
     def test_parseBoolishList(self) -> None:
-        bs = parsers.parseBoolishList(
+        flags = parsers.parseBoolishList(
             "Boilerplate",
             "header yes, footer omit",
-            default=True,
             validLabels={"header", "footer"},
             extraValues={"omit": False},
             lineNum=1,
         )
-        self.assertTrue("header" in bs)
-        self.assertFalse("footer" in bs)
-        self.assertTrue("other" in bs)
+        self.assertEqual(flags, {"header": True, "footer": False})
 
     def test_joins(self) -> None:
-        self.assertEqual(joins.joinValue(1, 2), 2)
-        self.assertEqual(joins.joinList([1, 2], [3]), [1, 2, 3])
-        self.assertEqual(joins.joinDict({"a": 1, "b": 2}, {"b": 20, "c": 3}), {"a": 1, "b": 20, "c": 3})
+        ms = joins.MergeStrategy
+        self.assertEqual(ms.VALUE.combine(1, 2), 2)
+        self.assertEqual(ms.LIST.combine([1, 2], [3]), [1, 2, 3])
+        self.assertEqual(ms.DICT.combine({"a": 1, "b": 2}, {"b": 20, "c": 3}), {"a": 1, "b": 20, "c": 3})
 
-        mergedBs = joins.joinBoolSet(config.BoolSet(["a"], default=False), config.BoolSet({"a": False}, default=True))
+        mergedBs = ms.BOOL_SET.apply(config.BoolSet(["a", "b"], default=True), {"a": False})
         self.assertTrue(mergedBs.default)
         self.assertFalse("a" in mergedBs)
+        self.assertTrue("b" in mergedBs)
 
         ddA: defaultdict[str, list[int]] = defaultdict(list, {"k": [1]})
         ddB: defaultdict[str, list[int]] = defaultdict(list, {"k": [2], "m": [3]})
-        self.assertEqual(dict(joins.joinDdList(ddA, ddB)), {"k": [2], "m": [3]})
+        self.assertEqual(dict(ms.DD_LIST.combine(ddA, ddB)), {"k": [1, 2], "m": [3]})
 
     def test_inferIndent(self) -> None:
         # Short doc -> None
@@ -948,10 +1013,24 @@ class TestDoctypesManager(unittest.TestCase):
 
         # Unique group resolves org automatically; ambiguous group requires org
         dt = self.mgr.getDoctype(None, "csswg", "ed")
+        assert dt.org is not None and dt.group is not None and dt.status is not None
         self.assertEqual(dt.org.name, "W3C")
         self.assertEqual(dt.group.fullName(), "W3C/CSSWG")
         self.assertTrue(dt.group.privSec)
         self.assertEqual(dt.status.fullName(), "W3C/ED")
+
+        # Missing fields resolve to None (no NIL_* sentinels)
+        emptyDt = self.mgr.getDoctype(None, None, None)
+        self.assertIsNone(emptyDt.org)
+        self.assertIsNone(emptyDt.group)
+        self.assertIsNone(emptyDt.status)
+        self.assertEqual(str(emptyDt), "Doctype<org=(not provided), group=(not provided), status=(not provided)>")
+
+        # Generic status specified with an org prefix reports generic-status error (fixed by orgName=None)
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
+            self.mgr.getDoctype(None, None, "W3C/DREAM")
+        self.assertIn("Your Status 'DREAM' is a generic status", buf.getvalue())
 
         self.assertIsNone(self.mgr.getGroup(None, "SHARED"))
         self.assertIsNotNone(self.mgr.getGroup("WHATWG", "SHARED"))
@@ -962,6 +1041,71 @@ class TestDoctypesManager(unittest.TestCase):
         self.assertTrue(dt.status.looselyMatch("W3C/"))
         self.assertFalse(dt.status.looselyMatch("WHATWG/ED"))
         self.assertFalse(dt.status.looselyMatch("WD"))
+        self.assertTrue(dream.looselyMatch("DREAM"))
+        self.assertFalse(dream.looselyMatch("W3C/DREAM"))
+
+
+class TestReferenceManagerLocalDfns(unittest.TestCase):
+    def _makeManager(self) -> ReferenceManager:
+        mgr = ReferenceManager()
+        mgr.vshortname = "test-spec-1"
+        mgr.shortname = "test-spec"
+        mgr.specLevel = "1"
+        return mgr
+
+    def test_adjustKey_displayText_and_indexing_across_local_dfn_paths(self) -> None:
+        mgr = self._makeManager()
+        dfnCss = h.E.dfn({"id": "dfn-css", "data-dfn-type": "dfn"}, "CSS")
+        dfnColor = h.E.dfn({"id": "dfn-color", "data-dfn-type": "dfn"}, "Color")
+        dfnCamel = h.E.dfn({"id": "dfn-camel", "data-dfn-type": "dfn"}, "camelCase")
+        dfnDesc1 = h.E.dfn({"id": "val-foo", "data-dfn-type": "value", "data-dfn-for": "@foo/bar"}, "Auto")
+        dfnDesc2 = h.E.dfn({"id": "val-baz", "data-dfn-type": "value", "data-dfn-for": "@baz/bar"}, "Auto")
+        dfnIdlMethod = h.E.dfn({"id": "dom-widget-run", "data-dfn-type": "method", "data-dfn-for": "Widget"}, "run(x)")
+        dfnIdlPerm = h.E.dfn({"id": "perm-gps", "data-dfn-type": "permission"}, "GPS")
+
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
+            mgr.addLocalDfns([dfnCss, dfnColor, dfnCamel, dfnDesc1, dfnDesc2])
+            mgr.addIdlLocalDfns(
+                [
+                    NewIdlDfn(dfnIdlMethod, "method", ["run(x)", "run()"], ["Widget"]),
+                    NewIdlDfn(dfnIdlPerm, "permission", ["GPS"], []),
+                ],
+            )
+            # Re-registering an existing alias for the same element is a no-op; a new alias is added.
+            mgr.addLocalDfnTexts(dfnIdlMethod, ["run(x)", "run(x, y)"])
+            self.assertEqual(m.state.categoryCounts["fatal"], 0)
+        self.assertEqual(buf.getvalue(), "")
+
+        # Duplicate lowercase-key dfn on a different element reports a fatal error with refKey.
+        dfnDupCss = h.E.dfn({"id": "dfn-css-2", "data-dfn-type": "dfn"}, "css")
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
+            mgr.addLocalDfns([dfnDupCss])
+            self.assertEqual(m.state.categoryCounts["fatal"], 1)
+        self.assertIn("Multiple local 'dfn' <dfn>s have the same linking text 'css'.", buf.getvalue())
+
+        # Lowercase types are indexed under refKey (lowercased) while preserving adjustKey displayText.
+        self.assertEqual(mgr.localRefs.refs["css"][0].text, "css")
+        self.assertEqual(mgr.localRefs.refs["css"][0].displayText, "CSS")
+        self.assertEqual(mgr.localRefs.refs["color"][0].text, "color")
+        self.assertEqual(mgr.localRefs.refs["color"][0].displayText, "color")
+        self.assertEqual(mgr.localRefs.refs["camelcase"][0].text, "camelcase")
+        self.assertEqual(mgr.localRefs.refs["camelcase"][0].displayText, "camelCase")
+        self.assertEqual(mgr.localRefs.refs["gps"][0].text, "gps")
+        self.assertEqual(mgr.localRefs.refs["gps"][0].displayText, "GPS")
+
+        # Descriptor @foo/bar and @baz/bar don't falsely collide on expanded bare `bar`,
+        # and both register under their full descriptor and bare descriptor in fors.
+        self.assertEqual(len(mgr.localRefs.refs["auto"]), 2)
+        self.assertEqual(mgr.localRefs.refs["auto"][0].for_, ["@foo/bar", "bar"])
+        self.assertEqual(mgr.localRefs.refs["auto"][1].for_, ["@baz/bar", "bar"])
+        self.assertEqual(mgr.localRefs.fors["bar"], ["auto", "auto"])
+
+        # Same-element alias wasn't duplicated; new alias was registered and added to method variants.
+        self.assertEqual(len(mgr.localRefs.refs["run(x)"]), 1)
+        self.assertEqual(len(mgr.localRefs.refs["run(x, y)"]), 1)
+        self.assertIn("run(x, y)", mgr.localRefs.methods["run()"].variants)
 
 
 if __name__ == "__main__":

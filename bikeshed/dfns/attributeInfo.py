@@ -5,6 +5,7 @@ import re
 
 from .. import config, h, t
 from .. import messages as m
+from ..translate import _t
 
 
 def annotateDfns(doc: t.SpecT) -> None:
@@ -46,23 +47,14 @@ def addAttributeInfoSpans(doc: t.SpecT) -> None:
 
 
 def fillAttributeInfoSpans(doc: t.SpecT) -> None:
-    idx = doc.document.index
-    assert idx is not None
-    candidates: dict[t.ElementT, None] = {}
-    if b := idx.byBs.get("bs-attribute-info"):
-        candidates.update(b)
-    if b := idx.byBs.get("bs-dict-member-info"):
-        candidates.update(b)
-    if not candidates:
-        return
-    spans = [el for el in idx.sortInDocumentOrder(candidates) if el.tag == "span"]
+    spans = [el for el in h.findByBs(doc, "bs-attribute-info", "bs-dict-member-info") if el.tag == "span"]
     if not spans:
         return
 
     for el in spans:
         if not el.isEmpty():
-            # Manually filled, bail
-            return
+            # Manually filled, skip
+            continue
 
         info = getTargetInfo(doc, el)
         if info is None:
@@ -104,10 +96,10 @@ def getTargetInfo(
     targets = doc.widl.findTypedMembers(refType, referencedAttribute, containerName) if doc.hasWidl else []
 
     if len(targets) == 0:
-        m.die(f"Couldn't find target {referencedAttribute} '{refType}':\n{h.outerHTML(el)}", el=el)
+        m.die(f"Couldn't find target {referencedAttribute} '{refType}'.", el=el)
         return None
     elif len(targets) > 1:
-        m.die(f"Multiple potential target {referencedAttribute}s '{refType}':\n{h.outerHTML(el)}", el=el)
+        m.die(f"Multiple potential target {referencedAttribute}s '{refType}'.", el=el)
         return None
 
     fields = targets[0].targetInfoFields()
@@ -124,13 +116,13 @@ def htmlFromInfo(info: TargetInfo) -> list[t.NodeT]:
     if match := _SIMPLE_GENERIC_RE.match(info.type):
         # Simple higher-kinded types
         types = [h.E.a({"data-link-type": "idl-name"}, x.strip()) for x in match.group(2).split(",")]
-        deco.extend([" of type ", match[1], "<", *config.intersperse(types, ", "), ">"])
+        deco.extend([_t(" of type "), match[1], "<", *config.intersperse(types, ", "), ">"])
     elif "<" in info.type or "(" in info.type:
         # Unions or more-complex higher-kinded types
         # Currently just bail, but I need to address this at some point.
         deco.extend(
             [
-                " of type ",
+                _t(" of type "),
                 h.E.code({"class": "idl-code"}, info.type),
             ],
         )
@@ -138,17 +130,17 @@ def htmlFromInfo(info: TargetInfo) -> list[t.NodeT]:
         # Everything else
         deco.extend(
             [
-                " of type ",
+                _t(" of type "),
                 h.E.a({"data-link-type": "idl-name"}, info.type),
             ],
         )
 
     if info.readonly:
-        deco.append(", readonly")
+        deco.append(_t(", readonly"))
     if info.nullable:
-        deco.append(", nullable")
+        deco.append(_t(", nullable"))
     if info.default is not None:
-        deco.append(", defaulting to ")
+        deco.append(_t(", defaulting to "))
         deco.append(h.E.code(info.default))
 
     return deco

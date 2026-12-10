@@ -691,22 +691,19 @@ so they're specified before the individual commands:
 	you can prevent it from doing the check
 	with `--no-update`.
 
-: `--allow-nonlocal-files`
-: `--allow-execute`
-:: Bikeshed has the ability to include arbitrary files into your spec,
-	and in a few cases the ability to execute shell commands or Python
-	on your behalf
-	(to allow for some extensions).
+: `--no-config`
+:: Ignores Bikeshed's per-user configuration directory (see [[#config-dir]]).
+	Useful when you want a reproducible build unaffected by personal overrides.
+	(Golden-test mode always ignores user configuration automatically.)
 
-	By default, these are restricted:
-	you can only include files from the spec's own folder
-	or subfolders,
-	and arbitrary code execution is disallowed.
+: `--allow-nonlocal-files`
+:: Bikeshed has the ability to include files into your spec.
+	By default, this is restricted so that you can only include files
+	from the spec's own folder or subfolders.
 
 	If you trust the specs you are processing,
-	and need these abilities, however,
-	the restrictions can be relaxed
-	by passing these flags.
+	and need to include files from higher directories,
+	you can relax this restriction by passing `--allow-nonlocal-files`.
 
 
 `bikeshed spec` {#cli-spec}
@@ -880,64 +877,38 @@ you can pass `--just-tar` to the command
 (and omit the authentication flags that are normally required).
 This will cause Bikeshed to create a file named `test.tar` in your current directory.
 
-### Echidna Hooks ### {#echidna-hooks}
+### Additional Published Files ### {#publish-files oldids=echidna-hooks}
 
-Bikeshed's default publication behavior is usually sufficient,
-but if you need to customize it in some way,
-there are a few hooks you can use
-(assuming you can write Python).
-In an include file named `bs-extensions.include`,
-provide an implementation of the following methods
-(check the default version of this file for the default implementations,
-for the methods you don't want to change):
+By default, `bikeshed echidna` bundles `images`, `diagrams`, and `examples` (if present) alongside `Overview.html`.
+To include additional files or folders in the tar bundle—or relocate a shared file from a parent directory—use the repeatable [=Publish File=] metadata (in the spec itself or in a group's `defaults.include`):
 
-: `BSPrepTR(doc)`
-:: This method is called after processing is done,
-	when the document is ready to be packed up and sent to Echidna.
-	Here, you can perform whatever final post-processing is required.
-
-	<div class=example>
-		For example, the CSSWG EDs link to a stylesheet
-		in the parent directory of the server they're stored on.
-		In their `BSPrepTR()`,
-		they search for the link to that stylesheet,
-		and update it to point to the current directory instead.
-	</div>
-
-: `BSPublishAdditionalFiles(files)`
-:: This method allows you to specify what files should be included in the publishing bundle.
-	It must return an array of additional files/folders;
-	each entry must either be a string,
-	referring to a file/folder in the spec's directory or subdirectories,
-	or a tuple of 2 strings,
-	the first of which points to a file outside the spec's directory,
-	and the second of which provides the path the file should have within the spec's directory.
-
-	The `files` value provides the default values,
-	which you probably want to just extend,
-	rather than fully replace.
-	It defaults to `["images", "diagrams", "examples"]`,
-	indicating that those folders,
-	if present,
-	will be included.
-
-	<div class=example>
-		For example, as stated in the example for `BSPrepTR()`,
-		the CSSWG needs to include its stylesheet in with its specs.
-		To do so,
-		it just needs to add the entry `["../default.css", "default.css"]`
-		to the `files` array,
-		indicating that Bikeshed should grab the `default.css` file from the parent directory,
-		and put it in the spec's directory
-		(in the bundle)
-		with the same name.
-	</div>
+<div class=example>
+	```
+	Publish File: ../default.css default.css
+	```
+	When preparing for TR, Bikeshed rewrites `<link href="../default.css">` to `<link href="default.css">`
+	and adds `../default.css` to the Echidna tar bundle at `default.css`.
+	(Pass `--allow-nonlocal-files` if the source path sits above the spec's directory.)
+</div>
 
 `bikeshed update` {#cli-update}
 -------------------------------
 
 The `update` command updates Bikeshed's datafiles,
 which it uses for autolinking and similar things.
+Downloaded datafiles (and their generated companion indices) are stored in a format-versioned subdirectory of your user data directory (currently `v2`),
+separate from Bikeshed's bundled read-only baseline:
+
+* Linux / other POSIX: `$XDG_DATA_HOME/bikeshed/spec-data/v2` (default `~/.local/share/bikeshed/spec-data/v2`)
+* macOS: `~/Library/Application Support/bikeshed/spec-data/v2`
+* Windows: `%LOCALAPPDATA%\bikeshed\spec-data\v2`
+
+Set the `BIKESHED_DATA_DIR` environment variable to store downloaded datafiles at a custom path directly.
+Disposable caches (currently the inline GitHub issue response cache, `github-issues.json`)
+are stored separately in `$XDG_CACHE_HOME/bikeshed` (`~/.cache/bikeshed`),
+`~/Library/Caches/bikeshed`, or `%LOCALAPPDATA%\bikeshed\Cache`
+(override with the `BIKESHED_CACHE_DIR` environment variable).
+
 By default it'll update all of its datafiles,
 but if you want to update only particular ones,
 you can pass any or all of the following flags:
@@ -1034,6 +1005,32 @@ The `-t` output is already more than enough to actually work with,
 but it would still be good to describe it more fully.
 
 
+User Configuration Folder {#config-dir}
+---------------------------------------
+
+If you want extra bibliography entries, anchor definitions, link defaults, boilerplates, doctypes,
+or syntax-highlighting grammars available across all specs on your machine without placing copies beside each spec,
+put them in Bikeshed's per-user configuration folder:
+
+* Linux / other POSIX: `$XDG_CONFIG_HOME/bikeshed` (default `~/.config/bikeshed`)
+* macOS: `~/Library/Application Support/bikeshed`
+* Windows: `%APPDATA%\bikeshed`
+
+Set the `BIKESHED_CONFIG_DIR` environment variable to point directly at a custom directory on any platform.
+Any of the following entries are picked up automatically when present
+(no `Local Boilerplate` or `External Infotrees` opt-in is required),
+and sit in precedence strictly between spec-local definitions and Bikeshed's downloaded/bundled data:
+
+* `biblio.json` — extra SpecRef-format bibliography entries (overridden by inline `<pre class=biblio>` and spec-local `biblio.json`).
+* `anchors.bsdata` — extra external anchor definitions (in InfoTree format).
+* `link-defaults.infotree` — extra cross-spec link defaults.
+* `boilerplate/` — custom `.include` files following the standard `org-<org>/<group>/`, `org-<org>/`, and `default/` directory layout.
+* `boilerplate/doctypes.kdl` — extra or overridden generic statuses, orgs, groups, and org statuses, merged on top of Bikeshed's built-in doctypes.
+* `grammars/<lang>.json` — extra or overridden TextMate JSON syntax-highlighting grammars (lowercase language name; overridden by spec-declared grammars).
+
+Pass `--no-config` (or build in `--testing` mode) to ignore this directory completely.
+
+
 <!-- Big Text: metadata
 
 █     █ █████▌ █████▌  ███▌  ████▌   ███▌  █████▌  ███▌
@@ -1072,6 +1069,10 @@ you can either repeat the key on each line,
 or start subsequent lines with whitespace to reuse the last-seen key
 (and for multiline prose keys like [=Abstract=], [=Status Text=], [=Custom Warning Text=], and [[#md-custom|custom `!` keys]],
 even blank lines will continue the previous key).
+You can also include single-line or multi-line HTML comments (`<!-- ... -->`) in a metadata block:
+a comment starts when `<!--` appears unindented at the very start of a line (like a metadata key)
+and ends at the very next `-->`, which must be at the end of a line (followed only by optional whitespace).
+Any `<!--` appearing later on a line (including on indented continuation lines or inside a metadata value) is left untouched as literal text.
 
 <div class=note>
 	Several metadata keys take boolean-like values:
@@ -1365,6 +1366,14 @@ These keys specify the URLs for current, published, previous, and translated ver
 		(unless the [=[HISTORY]=] macro is automatically populated, as on dated W3C `/TR` specs).
 		Can be specified multiple times for multiple URLs.
 
+	: <dfn>Language</dfn>
+	:: A BCP 47 language tag (such as `ja` or `zh-Hans`, defaulting to `en`)
+		selecting which compiled GNU gettext catalog under `bikeshed/translate/locales/<lang>/LC_MESSAGES/bikeshed.mo`
+		Bikeshed uses for generated document strings
+		(falling back progressively across subtags, then to English if no catalog is available).
+		Use `bikeshed translate` (`--extract`, `--init LANG`, `--merge`, `--compile`) to manage `bikeshed/translate/messages.pot` and locale catalogs.
+		See [[#translations]] for details.
+
 	: <dfn>Translation</dfn>
 	:: Indicates a translation of the document.
 		Can be specified multiple times for multiple translations.
@@ -1568,12 +1577,21 @@ These keys control the visual presentation, boilerplate generation, and HTML out
 		(defaulting to false),
 		e.g. `Local Boilerplate: footer yes` to look for `footer.include` and `footer-[STATUS].include` next to the specification.
 		This also works for default includes that aren't quite boilerplate,
-		like [[#default-metadata|`defaults.include`]], [[#computed-metadata|`computed-metadata.include`]], and [[#echidna-hooks|`bs-extensions.include`]].
+		like [[#default-metadata|`defaults.include`]] and [[#computed-metadata|`computed-metadata.include`]].
 
 	: <dfn>Metadata Include</dfn>
 	: <dfn>Metadata Order</dfn>
 	:: Control which entries appear in the `spec-metadata` boilerplate section and in what order.
 		See [[#rearranging-metadata]] for details.
+
+	: <dfn>Reset Metadata</dfn>
+	:: A repeatable, comma-separated list of metadata key names (including custom `!`-prefixed keys)
+		that should start fresh in the current metadata layer
+		(whether in `defaults.include`, `computed-metadata.include`, `<pre class=metadata>`, or `--md-reset-metadata=...`),
+		discarding values from earlier layers before applying any entries for those keys in the same layer.
+		List and map keys reset to empty;
+		[=boolish list=] keys clear all explicit and built-in seeded flags (for example, resetting [=Markup Shorthands=] or [=Complain About=] starts all entries off, while [=Boilerplate=] and [=Metadata Include=] clear explicit overrides and retain their default-on fallback);
+		scalar keys revert to Bikeshed's built-in default.
 
 	: <dfn>Text Macro</dfn>
 	:: Lets you specify custom [[#text-macros|text macros]], like `[TITLE]` or `[DATE]`,
@@ -1588,6 +1606,13 @@ These keys control the visual presentation, boilerplate generation, and HTML out
 		for common errors that would make a spec fail the W3C's PubRules check.
 		This is applied automatically when you run the [[#cli-echidna|`bikeshed echidna`]] command to publish your spec,
 		but you can use it manually to check precisely what your spec will look like when published.
+
+	: <dfn>Publish File</dfn>
+	:: Repeatable entry specifying an extra file or folder to bundle during [[#cli-echidna|`bikeshed echidna`]] publication,
+		in the form `<source-path>` or `<source-path> <dest-path>` (where `<dest-path>` defaults to `<source-path>` and must be a relative path inside the bundle).
+		Either path may be wrapped in single or double quotes if it contains whitespace (use `\"`, `\'`, or `\\` to escape matching quotes or backslashes inside quotes).
+		When `<source-path>` differs from `<dest-path>` and [=Prepare For TR=] is enabled,
+		matching `<link href>` attributes are rewritten from `<source-path>` to `<dest-path>`.
 
 	: <dfn>Slim Build Artifact</dfn>
 	:: A [=boolish=] value (defaulting to false)
@@ -1686,9 +1711,6 @@ These keys control how Bikeshed parses Markdown, shorthands, custom elements, co
 	:: Specifies an external TextMate grammar file for [[#syntax-highlighting|syntax highlighting]],
 		in the format `<grammar-name> <file-path>`.
 		The file path is resolved relative to the input document.
-
-	: <dfn>Legacy Highlights</dfn>
-	:: A comma-separated list of language names that are allowed to trigger the legacy Pygments-based highlighter without outputting a warning.
 
 	: <dfn>Line Numbers</dfn>
 	:: A [=boolish=] value (defaulting to off) specifying whether, by default,
@@ -3152,7 +3174,7 @@ Syntax highlighting is performed client-side using the CSS Custom Highlight API,
 powered by Dave Rupert's microlighter library using TextMate grammars.
 Only the grammars needed by the document are inlined into the generated output.
 
-Bikeshed includes built-in support for 228 languages:
+Bikeshed includes built-in support for 230 languages:
 `abnf`, `actionscript-3` (or `actionscript`/`as3`), `ahk` (or `ahk1`), `angular-html`, `angular-ts`,
 `apache`, `apex`, `ara`, `asciidoc` (or `adoc`), `assembly` (or `asm`), `astro`, `awk`,
 `ballerina`, `bash` (or `sh`/`shell`/`shellscript`/`zsh`), `bat` (or `batch`/`cmd`), `beancount`,
@@ -3160,13 +3182,13 @@ Bikeshed includes built-in support for 228 languages:
 `cadence` (or `cdc`), `cairo`, `cddl`, `chapel` (or `chpl`), `clarity`, `clojure` (or `clj`),
 `cmake`, `cobol`, `codeowners`, `codeql` (or `ql`), `coffee` (or `coffeescript`),
 `common-lisp` (or `lisp`), `coq`, `cpp` (or `c++`), `crystal`, `csharp` (or `c#`), `css`, `csv`,
-`cue`, `cypher` (or `cql`), `d`, `dart`, `desktop`, `dockerfile` (or `docker`), `dotenv`, `ebnf`,
+`cue`, `cypher` (or `cql`), `d`, `dart`, `desktop`, `dockerfile` (or `docker`), `dotenv`, `dtd`, `ebnf`,
 `edge`, `elixir`, `elm`, `emacs-lisp` (or `elisp`), `erlang` (or `erl`), `fennel`, `fish`,
 `fluent` (or `ftl`), `fortran-fixed-form` (or `f`/`f77`/`for`),
 `fortran-free-form` (or `f03`/`f08`/`f18`/`f90`/`f95`), `fsharp` (or `f#`/`fs`),
 `gdresource` (or `tres`/`tscn`), `gdscript` (or `gd`), `gdshader`, `genie`, `gherkin`,
 `git-commit`, `git-diff` (or `diff`), `git-rebase`, `gleam`, `glimmer-js` (or `gjs`),
-`glimmer-ts` (or `gts`), `gn`, `go` (or `golang`), `gold` (or `grm`), `grammarkdown`,
+`glimmer-ts` (or `gts`), `glsl`, `gn`, `go` (or `golang`), `gold` (or `grm`), `grammarkdown`,
 `graphql` (or `gql`), `groovy`, `hack`, `haml`, `handlebars` (or `hbs`), `haskell` (or `hs`),
 `haxe`, `heex`, `hjson`, `hlsl`, `html` (or `markup`/`svg`), `html-derivative`, `http`, `hxml`,
 `hy`, `imba`, `ini`, `java`, `javascript` (or `js`/`jsx`), `jinja`, `jison`, `json`, `json5`,
@@ -3176,7 +3198,7 @@ Bikeshed includes built-in support for 228 languages:
 `mdc`, `mdx`, `mermaid` (or `mmd`), `mojo`, `moonbit` (or `mbt`/`mbti`), `move`,
 `narrat` (or `nar`), `nextflow` (or `nf`), `nextflow-groovy`, `nginx`, `nim`, `nix`, `nsis`,
 `nushell` (or `nu`), `objective-c`, `objective-cpp`, `ocaml`, `odin`, `openscad` (or `scad`),
-`pascal`, `pegjs` (or `peggy`), `perl`, `php`, `pkl`, `plsql`, `polar`, `postcss`, `powerquery`,
+`pascal`, `pegjs` (or `peggy`), `perl`, `php`, `pkl`, `plsql`, `po` (or `pot`), `polar`, `postcss`, `powerquery`,
 `powershell`, `prisma`, `prolog`, `proto` (or `protobuf`), `pug` (or `jade`), `puppet`,
 `purescript`, `python` (or `py`), `qml`, `qmldir`, `qss`, `r`, `raku` (or `perl6`), `razor`,
 `rbs` (or `ruby-signature`), `reg`, `regexp` (or `regex`), `riscv`, `ron`, `rosmsg`, `rst`,
@@ -3242,30 +3264,17 @@ Highlight Grammar: my-lang grammars/my-lang.json
 </pre>
 </xmp>
 
-Missing Languages and Legacy Highlighting {#missing-languages}
------------------------------------------
+Missing Languages {#missing-languages}
+-----------------
 
 If a code block specifies a language that is not built into Bikeshed
-and has not been provided by the author,
-Bikeshed falls back to generation-time highlighting using Pygments.
-Because this legacy codepath injects custom `<c->` elements
-and runs more slowly during spec generation,
-Bikeshed will output a warning
-recommending that you find or write a TextMate grammar for the language.
+and has not been provided via [=Highlight Grammar=] or `<pre class=highlight-grammar>`,
+Bikeshed will report an error and leave the block unhighlighted.
 
 Note: Adding more highlight languages to Bikeshed is effectively free,
 so if you have a language you want to use that's not currently included,
 please [file an issue](http://github.com/speced/bikeshed/issues/new)
-pointing me to a textmate grammar for the language!
-
-If you intentionally want to use the legacy highlighter without warnings,
-you can allow specific languages using the [=Legacy Highlights=] metadata:
-
-<xmp highlight=html>
-<pre class=metadata>
-Legacy Highlights: ada, racket
-</pre>
-</xmp>
+pointing me to a permissively-licensed TextMate grammar for the language!
 
 Note: If you use `highlight=html`,
 <{script}> and <{style}> elements are automatically highlighted with JS and CSS rules.
@@ -5494,6 +5503,115 @@ This uses several of Bikeshed's boilerplating features:
 	The list of Bikeshed-provided `data-fill-with` / `data-replace-with` values can be found at [[#bp-sections]].
 	At minimum, you want to include the `abstract`, `table-of-contents`, and `spec-metadata` sections here;
 	they're all most useful at the top of the document.
+
+Translations {#translations}
+============================
+
+The Bikeshed-generated text in a document can be automatically switched to non-English languages
+using GNU gettext message catalogs.
+Set the [=metadata/Language=] metadata key to a BCP 47 language tag (via `<pre class=metadata>`, `defaults.include`, or `--md-language=...`) to select a catalog:
+
+```bikeshed
+<pre class=metadata>
+Language: zh-Hans
+</pre>
+```
+
+Language tags are normalized from `-` to `_` and resolved with progressive subtag fallback
+(for example, `zh-Hans-CN` checks `zh_Hans_CN`, then `zh_Hans`, then `zh`),
+falling back to the default English strings when no catalog or entry exists.
+Host environment variables such as `LANG` and `LC_ALL` are ignored so builds stay reproducible.
+
+Note: If you just want to link a spec to existing translations in other languages
+(rendered under "Translations" in the spec metadata block),
+use the separate [=metadata/Translation=] metadata key instead.
+
+Managing Translation Catalogs {#translate-cli}
+----------------------------------------------
+
+If you want to add or edit an existing translation,
+you must have an editable install of Bikeshed.
+(See [[#install-dev]].)
+Translatable strings are extracted into `bikeshed/translate/messages.pot`,
+and locale catalogs live under `bikeshed/translate/locales/<lang>/LC_MESSAGES/bikeshed.po`
+(compiled beside them to `bikeshed.mo`).
+
+With GNU gettext (`xgettext`, `msginit`, `msgmerge`, and `msgfmt`) installed on your `PATH`,
+use the `bikeshed translate` subcommand to maintain them:
+
+```bash
+bikeshed translate --extract       # Regenerate messages.pot from bikeshed/
+bikeshed translate --init ja       # Create locales/ja/LC_MESSAGES/bikeshed.po
+bikeshed translate --merge         # Merge messages.pot updates into existing .po files
+bikeshed translate --compile       # Compile existing .po files into .mo files
+bikeshed translate                 # Run --extract, --merge, and --compile
+```
+
+To contribute a new translation (or update an existing one):
+
+1. **Create or refresh the `.po` file.**
+	For a new locale, run `bikeshed translate --init <lang>` (for example, `ja` or `zh-Hans`).
+	This generates `bikeshed/translate/locales/<lang>/LC_MESSAGES/bikeshed.po` from `messages.pot`,
+	converting hyphens in the directory name to underscores (such as `zh_Hans`).
+	To update an existing locale after Bikeshed adds or changes strings, run `bikeshed translate --extract --merge` instead.
+	Don't edit `messages.pot` directly; it is generated from the source code.
+
+2. **Translate `bikeshed.po`.**
+	Open the locale's `bikeshed.po` file and fill in the `msgstr ""` line under each `msgid "..."`
+	(leave `msgid` lines unchanged; any entry left empty falls back to English).
+	Each entry includes `#: bikeshed/...` source comments if you need surrounding context:
+
+	```po
+	#: bikeshed/boilerplate/indexes.py:591
+	msgid "References"
+	msgstr "参考文献"
+	```
+
+	`.po` files are plain UTF-8 text, so any text editor works,
+	or you can use a dedicated gettext editor such as Poedit, Lokalize, Gtranslator, Emacs `po-mode`, or a VS Code gettext extension
+	(which make it easier to filter untranslated entries and check formatting).
+	A few details to preserve while editing:
+	* Keep the `{name}` placeholder identifiers unchanged on entries marked `#, python-brace-format`
+		(you can reorder them to match your language's grammar).
+	* Preserve meaningful leading or trailing spaces when an `msgid` is stitched adjacent to inline markup
+		(for example, `" Descriptors"` or `" of type "`).
+	* Some compact Property Index column headers (such as `"Com­puted value"`) contain literal UTF-8 soft hyphen characters (`U+00AD`) for optional line breaks;
+		don't alter the `msgid`, and include soft hyphens in your `msgstr` only if helpful for your language.
+	* After a `--merge`, review any entries flagged `#, fuzzy` and remove the `fuzzy` line once confirmed (gettext skips fuzzy entries when compiling).
+
+3. **Compile the catalog.**
+	Run `bikeshed translate --compile` to generate `bikeshed.mo` next to `bikeshed.po`.
+	This runs `msgfmt --check`, which catches syntax mistakes and mismatched format placeholders.
+	(Bikeshed reads the compiled `.mo` file at build time, not the `.po` file.)
+
+4. **Preview your changes.**
+	Build a spec with `bikeshed spec --md-language=<lang> path/to/spec.bs`
+	(or temporarily set `Language: <lang>` in its metadata block) to check the output in context.
+
+5. **Include both files in your PR.**
+	Commit both `bikeshed.po` and the compiled `bikeshed.mo` under `bikeshed/translate/locales/<lang>/LC_MESSAGES/`.
+	You only need to include `bikeshed/translate/messages.pot` if you also changed translatable Python strings.
+
+Marking Strings in Bikeshed {#translate-marking}
+------------------------------------------------
+
+When adding new Bikeshed-generated document text in Python,
+wrap user-visible literals in `_t("...")` from `bikeshed.translate`
+(CLI errors and diagnostics stay in English and should not be wrapped).
+
+When a literal must stay in canonical English where it is written—such as
+metadata defaults initialized before [=metadata/Language=] is loaded,
+or canonical dictionary keys matched against metadata options—wrap it in `_tMark("...")` instead.
+`_tMark()` returns its input unchanged at runtime so `xgettext` still extracts the literal,
+and the value is translated later by passing the variable to `_t(...)` when rendered.
+
+Current Limitations {#translate-limitations}
+--------------------------------------------
+
+Translation catalogs currently cover Bikeshed's Python-generated document text only.
+Client-side widget scripts, external boilerplate `.include` templates,
+month names in date macros, the standalone `bikeshed issues-list` command,
+and the document's `<html lang>` attribute (see [[#metadata-html]]) are not translated automatically.
 
 <!-- Big Text: railroad
 

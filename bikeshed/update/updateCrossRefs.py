@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from collections import defaultdict
 
 import requests
@@ -11,7 +12,7 @@ from alive_progress import alive_it
 
 from .. import config, t
 from .. import messages as m
-from ..refs import source as refSource
+from ..refs import index as refIndex
 
 if t.TYPE_CHECKING:
     AnchorsT: t.TypeAlias = defaultdict[str, list["AnchorT"]]
@@ -113,21 +114,22 @@ def update(path: str, dryRun: bool = False) -> set[str] | None:
             writtenPaths.add(p)
             with open(p, "w", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(specs, ensure_ascii=False, indent=2, sort_keys=True))
-        except Exception as e:
+        except OSError as e:
             m.die(f"Couldn't save spec database to disk.\n{e}")
             return None
         try:
+            os.makedirs(os.path.join(path, "headings"), exist_ok=True)
             for specName, specHeadings in headings.items():
                 p = os.path.join(path, "headings", f"headings-{specName}.json")
                 writtenPaths.add(p)
                 with open(p, "w", encoding="utf-8", newline="\n") as f:
                     f.write(json.dumps(specHeadings, ensure_ascii=False, indent=2, sort_keys=True))
-        except Exception as e:
+        except OSError as e:
             m.die(f"Couldn't save headings database to disk.\n{e}")
             return None
         try:
             writtenPaths.update(writeAnchorsFile(anchors, path))
-        except Exception as e:
+        except OSError as e:
             m.die(f"Couldn't save anchor database to disk.\n{e}")
             return None
         try:
@@ -135,10 +137,10 @@ def update(path: str, dryRun: bool = False) -> set[str] | None:
             writtenPaths.add(p)
             with open(p, "w", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(methods, ensure_ascii=False, indent=2, sort_keys=True))
-            idxPath = os.path.join(path, "methods.idx")
-            refSource.buildJsonObjectIndex(p, idxPath)
+            idxPath = f"{p}.idx"
+            refIndex.buildJsonObjectIndex(p, idxPath)
             writtenPaths.add(idxPath)
-        except Exception as e:
+        except OSError as e:
             m.die(f"Couldn't save methods database to disk.\n{e}")
             return None
         try:
@@ -146,10 +148,10 @@ def update(path: str, dryRun: bool = False) -> set[str] | None:
             writtenPaths.add(p)
             with open(p, "w", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(fors, ensure_ascii=False, indent=2, sort_keys=True))
-            idxPath = os.path.join(path, "fors.idx")
-            refSource.buildJsonObjectIndex(p, idxPath)
+            idxPath = f"{p}.idx"
+            refIndex.buildJsonObjectIndex(p, idxPath)
             writtenPaths.add(idxPath)
-        except Exception as e:
+        except OSError as e:
             m.die(f"Couldn't save fors database to disk.\n{e}")
             return None
 
@@ -162,7 +164,7 @@ def gatherWebrefData(specs: SpecsT, anchors: AnchorsT, headings: AllHeadingsT) -
     currentWebrefData = [x for x in specsFromWebref("current") if "dfns" in x or "headings" in x]
     snapshotWebrefData = specsFromWebref("snapshot")
 
-    progress = alive_it(currentWebrefData, dual_line=True)
+    progress = alive_it(currentWebrefData, dual_line=True, file=sys.stdout, theme=m.progressTheme())
     for rawWSpec in progress:
         spec = canonSpecFromWebref(rawWSpec)
         currentUrl = spec["current_url"]
@@ -211,8 +213,8 @@ def specsFromWebref(status: t.Literal["current", "snapshot"]) -> list[WebrefSpec
     url = ("ed" if status == "current" else "tr") + "/index.json"
     j = dataFromWebref(url)
     if j is None or j.get("results") is None:
-        msg = f"No {status} specs data from WebRef. Got:\n{json.dumps(j, indent=1)}"
-        raise Exception(msg)
+        msg = f"No {status} specs data from WebRef. Got:\n{json.dumps(j, indent=1, ensure_ascii=False)}"
+        raise RuntimeError(msg)
     rawSpecs = t.cast("list[WebrefSpecT]", j["results"])
     filteredSpecs: list[WebrefSpecT] = []
     for spec in rawSpecs:
@@ -226,8 +228,8 @@ def anchorsFromWebref(status: t.Literal["current", "snapshot"], urlSuffix: str) 
     url = ("ed" if status == "current" else "tr") + "/" + urlSuffix
     j = dataFromWebref(url)
     if j is None or j.get("dfns") is None:
-        msg = f"No WebRef dfns data at {url}. Got:\n{json.dumps(j, indent=1)}"
-        raise Exception(msg)
+        msg = f"No WebRef dfns data at {url}. Got:\n{json.dumps(j, indent=1, ensure_ascii=False)}"
+        raise RuntimeError(msg)
     return t.cast("list[WebrefAnchorT]", j["dfns"])
 
 
@@ -235,8 +237,8 @@ def headingsFromWebref(status: t.Literal["current", "snapshot"], urlSuffix: str)
     url = ("ed" if status == "current" else "tr") + "/" + urlSuffix
     j = dataFromWebref(url)
     if j is None or j.get("headings") is None:
-        msg = f"No WebRef headings data at {url}. Got:\n{json.dumps(j, indent=1)}"
-        raise Exception(msg)
+        msg = f"No WebRef headings data at {url}. Got:\n{json.dumps(j, indent=1, ensure_ascii=False)}"
+        raise RuntimeError(msg)
     return t.cast("list[WebrefHeadingT]", j["headings"])
 
 
@@ -245,14 +247,14 @@ def dataFromWebref(url: str) -> t.JSONObject:
     webrefAPIUrl = "https://raw.githubusercontent.com/w3c/webref/main/"
     try:
         response = requests.get(webrefAPIUrl + url, timeout=5)
-    except Exception as e:
+    except requests.RequestException as e:
         msg = f"Couldn't download data from Webref.\n{e}"
-        raise Exception(msg) from e
+        raise RuntimeError(msg) from e
     try:
         data = response.json()
-    except Exception as e:
+    except json.JSONDecodeError as e:
         msg = f"Data retrieved from Webref wasn't valid JSON for some reason. Try downloading again?\n{e}"
-        raise Exception(msg) from e
+        raise RuntimeError(msg) from e
     return t.cast("t.JSONObject", data)
 
 
@@ -445,7 +447,7 @@ def extractForsData(anchors: AnchorsT) -> ForsT:
 def writeAnchorsFile(anchors: AnchorsT, path: str) -> set[str]:
     """
     Write all anchor entries to a single grouped `anchors.data` file paired with
-    its precomputed binary index `anchors.idx`.
+    its precomputed binary index `anchors.data.idx`.
 
     Entry format (keys may have multiple contiguous entries):
     key
@@ -477,6 +479,6 @@ def writeAnchorsFile(anchors: AnchorsT, path: str) -> set[str]:
             ]
             anchorsByKey[refKey].append("\n".join(lines))
     dataPath = os.path.join(path, "anchors.data")
-    idxPath = os.path.join(path, "anchors.idx")
-    refSource.writeIndexedAnchors(anchorsByKey, dataPath, idxPath)
+    idxPath = f"{dataPath}.idx"
+    refIndex.writeIndexedAnchors(anchorsByKey, dataPath, idxPath)
     return {dataPath, idxPath}
