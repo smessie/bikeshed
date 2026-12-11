@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import io
 import json
@@ -10,6 +11,7 @@ import re
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -22,6 +24,9 @@ from bikeshed import messages as m
 from bikeshed.config.BoolSet import BoolSet
 from bikeshed.h.dom import E
 from bikeshed.h.index import DocumentIndex
+from bikeshed.h.parser import DEFAULT_PARSE_CONFIG, Stream
+from bikeshed.h.parser import css as parserCss
+from bikeshed.h.parser import html as parserHtml
 from bikeshed.h.tree import Element
 from bikeshed.stringEnum import StringEnum
 from tests.unit.dom_selectors import find
@@ -519,7 +524,7 @@ org "W3C" {
             "bikeshed/fonts/smallblocks.bsfont",
             "bikeshed/fonts/bigblocks.bsfont",
             "bikeshed/spec-data/readonly/boilerplate/doctypes.kdl",
-            "bikeshed/spec-data/readonly/manifest.txt",
+            "bikeshed/spec-data/readonly/manifest.kdl",
             "tests/metadata.kdl",
         ):
             fullPath = os.path.join(repoRoot, relPath)
@@ -664,7 +669,8 @@ class TestVcsHelpers(unittest.TestCase):
         self.assertIsNone(repository.parseGithubRepositoryUrl("https://github.com/w3c/."))
         self.assertIsNone(repository.parseGithubRepositoryUrl("https://github.com/w3c/.."))
 
-        parsedShorthand = metadata.parsers.parseRepository("Repository", "w3c/w3c.github.io", None)
+        rep = m.MessagesState(fh=io.StringIO(), printMode="plain", dieOn="nothing")
+        parsedShorthand = metadata.parsers.parseRepository("Repository", "w3c/w3c.github.io", None, reporter=rep)
         self.assertIsInstance(parsedShorthand, repository.GithubRepository)
         assert isinstance(parsedShorthand, repository.GithubRepository)
         self.assertEqual(parsedShorthand.name, "w3c/w3c.github.io")
@@ -674,7 +680,13 @@ class TestVcsHelpers(unittest.TestCase):
         self.assertEqual(ghRepo.formatIssueUrl(), "https://github.com/w3c/w3c.github.io/issues/")
         self.assertEqual(ghRepo.formatIssueUrl("42"), "https://github.com/w3c/w3c.github.io/issues/42")
 
-        parsedUnknown = metadata.parsers.parseRepository("Repository", "https://code.example.com/spec", None)
+        rep = m.MessagesState(fh=io.StringIO(), printMode="plain", dieOn="nothing")
+        parsedUnknown = metadata.parsers.parseRepository(
+            "Repository",
+            "https://code.example.com/spec",
+            None,
+            reporter=rep,
+        )
         self.assertIsInstance(parsedUnknown, repository.UnknownRepository)
         assert isinstance(parsedUnknown, repository.UnknownRepository)
         self.assertEqual(parsedUnknown.formatIssueUrl(), "https://code.example.com/spec")
@@ -730,6 +742,82 @@ class TestFatalBuildError(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("cli boom", buf.getvalue())
 
+    def test_context_scoped_message_state_isolation(self) -> None:
+        outerBuf = io.StringIO()
+        innerBuf = io.StringIO()
+        ctx = contextvars.copy_context()
+
+        def emitInCopiedContext() -> None:
+            with m.newMessageState(fh=innerBuf, printMode="plain", dieOn="nothing"):
+                m.warn("from copy")
+
+        with m.newMessageState(fh=outerBuf, printMode="plain", dieOn="nothing"):
+            ctx.run(emitInCopiedContext)
+            m.warn("from outer")
+            self.assertEqual(m.getState().categoryCounts["warning"], 1)
+
+        self.assertIn("from outer", outerBuf.getvalue())
+        self.assertNotIn("from copy", outerBuf.getvalue())
+        self.assertIn("from copy", innerBuf.getvalue())
+        self.assertNotIn("from outer", innerBuf.getvalue())
+
+    def test_spec_context_isolates_dieOn_and_propagates_closed(self) -> None:
+        from bikeshed import InputSource  # noqa: PLC0415
+        from bikeshed.Spec import Spec  # noqa: PLC0415
+
+        bsText = """<pre class=metadata>
+Title: Isolation Check
+Group: test
+Shortname: iso
+Level: 1
+Status: LS
+ED: https://example.com/iso
+Abstract: Test.
+Editor: Example
+Die On: nothing
+</pre>
+"""
+        buf = io.StringIO()
+        with m.newMessageState(fh=buf, printMode="json", dieOn="fatal", dieWhen="late"):
+            m.printOpener()
+            with Spec(
+                inputSource=InputSource.StringInputSource(bsText, sourceName="<unit-test>"),
+                fileRequester=retrieve.DataFileRequester(fileType="readonly"),
+            ) as doc:
+                doc.preprocess()
+                self.assertEqual(m.getState().dieOn, "nothing")
+                m.success("done")
+            self.assertEqual(m.getState().dieOn, "fatal")
+            self.assertTrue(m.getState().closed)
+            m.printCloser()
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual([entry["messageType"] for entry in parsed], ["success"])
+
+    def test_parser_leaves_emit_to_explicit_reporter(self) -> None:
+        ambientBuf = io.StringIO()
+        explicitBuf = io.StringIO()
+        explicit = m.MessagesState(fh=explicitBuf, printMode="plain", dieOn="nothing", printOn="everything")
+        with m.newMessageState(fh=ambientBuf, printMode="plain", dieOn="nothing", printOn="everything"):
+            parserHtml.parseStartTag(Stream("<div", DEFAULT_PARSE_CONFIG), 0, reporter=explicit)
+            parserCss.parseCSSProduction(Stream("<<unclosed", DEFAULT_PARSE_CONFIG), 0, reporter=explicit)
+            metadata.parsers.parseBoolean("Dark Mode", "nope", lineNum=1, reporter=explicit)
+            doctypes.utils.reconcileOrgs("W3C", "WHATWG", None, reporter=explicit)
+            self.assertEqual(m.getState().categoryCounts["fatal"], 0)
+        self.assertEqual(ambientBuf.getvalue(), "")
+        self.assertEqual(explicit.categoryCounts["fatal"], 4)
+
+    def test_speculative_markdown_link_does_not_duplicate_errors(self) -> None:
+        cfg = h.ParseConfig(markdownInline=True)
+        abortedBuf = io.StringIO()
+        with m.newMessageState(fh=abortedBuf, printMode="plain", dieOn="nothing"):
+            h.parseText("[note &bad text]", cfg, context=None)
+        self.assertEqual(abortedBuf.getvalue().count("&bad"), 1)
+
+        committedBuf = io.StringIO()
+        with m.newMessageState(fh=committedBuf, printMode="plain", dieOn="nothing"):
+            h.parseText("[link &bad text](https://example.com)", cfg, context=None)
+        self.assertEqual(committedBuf.getvalue().count("&bad"), 1)
+
 
 class TestPlatformPathsAndReadonly(unittest.TestCase):
     def test_platform_data_and_cache_defaults(self) -> None:
@@ -741,8 +829,8 @@ class TestPlatformPathsAndReadonly(unittest.TestCase):
         ):
             with mock.patch.dict(os.environ, {}, clear=True):
                 self.assertEqual(
-                    config.dataPath("manifest.txt"),
-                    f"/home/alice/.local/share/bikeshed/spec-data/{ver}/manifest.txt",
+                    config.dataPath("manifest.kdl"),
+                    f"/home/alice/.local/share/bikeshed/spec-data/{ver}/manifest.kdl",
                 )
                 self.assertEqual(
                     config.cachePath("github-issues.json"),
@@ -822,12 +910,12 @@ class TestPlatformPathsAndReadonly(unittest.TestCase):
                     os.path.join(customCache, "github-issues.json"),
                 )
                 self.assertEqual(
-                    retrieve.DataFileRequester(fileType="latest").path("manifest.txt"),
-                    os.path.join(customData, "manifest.txt"),
+                    retrieve.DataFileRequester(fileType="latest").path("manifest.kdl"),
+                    os.path.join(customData, "manifest.kdl"),
                 )
                 self.assertEqual(
-                    retrieve.DataFileRequester(fileType="readonly").path("manifest.txt"),
-                    config.readonlyDataPath("manifest.txt"),
+                    retrieve.DataFileRequester(fileType="readonly").path("manifest.kdl"),
+                    config.readonlyDataPath("manifest.kdl"),
                 )
 
     def test_boilerplate_retrieval_falls_back_to_readonly_when_data_dir_empty(self) -> None:
@@ -953,6 +1041,10 @@ Inline GitHub Issues: title
         from bikeshed.update.mode import UpdateMode  # noqa: PLC0415
 
         ver = manifestMod.CURRENT_VERSION
+        self.assertEqual(
+            updateManifest.ghPrefix,
+            f"https://github.com/speced/bikeshed-data/releases/download/data-v{ver}/",
+        )
         with self.assertRaises(manifestMod.UnsupportedManifestVersionError):
             manifestMod.Manifest.fromString(f"manifest version={ver + 1} {{\n}}\n")
 
@@ -1022,6 +1114,133 @@ Inline GitHub Issues: title
             ):
                 updateManifest.updateByManifest(tmpdir, dryRun=True, updateMode=UpdateMode.MANIFEST)
             self.assertNotIn("already up-to-date", buf.getvalue())
+
+    def test_manifest_release_archive_update_and_validation(self) -> None:
+        from bikeshed.update import manifest as manifestMod  # noqa: PLC0415
+        from bikeshed.update import updateManifest  # noqa: PLC0415
+        from bikeshed.update.mode import UpdateMode  # noqa: PLC0415
+
+        def makeTarBytes(
+            files: dict[str, bytes],
+            *,
+            extraMembers: t.Sequence[tarfile.TarInfo] = (),
+        ) -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                for name, data in files.items():
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                for extra in extraMembers:
+                    tar.addfile(extra)
+            return buf.getvalue()
+
+        def makeFakeGet(manifestText: str, archiveBytes: bytes, calls: list[str]) -> t.Callable[..., mock.Mock]:
+            def fakeGet(url: str, **_kwargs: t.Any) -> mock.Mock:
+                calls.append(url)
+                resp = mock.Mock(status_code=200)
+                if url == updateManifest.ghPrefix + manifestMod.MANIFEST_FILENAME:
+                    resp.text = manifestText
+                    return resp
+                self.assertEqual(url, updateManifest.ghPrefix + updateManifest.ARCHIVE_FILENAME)
+                resp.iter_content.return_value = [archiveBytes]
+                resp.__enter__ = mock.Mock(return_value=resp)
+                resp.__exit__ = mock.Mock(return_value=False)
+                return resp
+
+            return fakeGet
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            remoteDir = os.path.join(tmpdir, "remote")
+            localDir = os.path.join(tmpdir, "local")
+            os.makedirs(os.path.join(remoteDir, "biblio"))
+            os.makedirs(localDir)
+
+            remoteFiles = {
+                "specs.json": b'{"new": true}\n',
+                "languages.json": b'{"en": {}}\n',
+                "biblio/biblio-a.data": b"entry\n",
+            }
+            for rel, data in remoteFiles.items():
+                with open(os.path.join(remoteDir, *rel.split("/")), "wb") as fh:
+                    fh.write(data)
+            remoteManifest = manifestMod.Manifest.fromPath(
+                remoteDir,
+                allowedFiles=updateManifest.KNOWN_FILES,
+                allowedFolders=updateManifest.KNOWN_FOLDERS,
+            )
+            remoteManifest.dt = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+            manifestText = str(remoteManifest)
+
+            # Seed one obsolete file and one already-matching file locally.
+            obsoletePath = os.path.join(localDir, "wpt-tests.txt")
+            with open(obsoletePath, "wb") as fh:
+                fh.write(b"old\n")
+            with open(os.path.join(localDir, "languages.json"), "wb") as fh:
+                fh.write(remoteFiles["languages.json"])
+
+            symlinkInfo = tarfile.TarInfo(name="biblio/link.data")
+            symlinkInfo.type = tarfile.SYMTYPE
+            symlinkInfo.linkname = "/etc/passwd"
+            badArchives = [
+                makeTarBytes({**remoteFiles, "../evil.txt": b"nope"}),
+                makeTarBytes({**remoteFiles, "unexpected.txt": b"nope"}),
+                makeTarBytes(remoteFiles, extraMembers=[symlinkInfo]),
+                makeTarBytes({"specs.json": remoteFiles["specs.json"]}),
+            ]
+            for badBytes in badArchives:
+                calls: list[str] = []
+                buf = io.StringIO()
+                with (
+                    m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"),
+                    mock.patch.object(
+                        updateManifest.requests,
+                        "get",
+                        side_effect=makeFakeGet(manifestText, badBytes, calls),
+                    ),
+                ):
+                    result = updateManifest.updateByManifest(localDir, updateMode=UpdateMode.MANIFEST)
+                self.assertIsNone(result)
+                self.assertTrue(os.path.isfile(obsoletePath))
+                self.assertFalse(os.path.exists(os.path.join(tmpdir, "evil.txt")))
+
+            # Valid archive (including embedded manifest.kdl) updates files, removes obsolete file, and saves manifest.
+            goodBytes = makeTarBytes({**remoteFiles, manifestMod.MANIFEST_FILENAME: manifestText.encode("utf-8")})
+            calls = []
+            buf = io.StringIO()
+            with (
+                m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"),
+                mock.patch.object(
+                    updateManifest.requests,
+                    "get",
+                    side_effect=makeFakeGet(manifestText, goodBytes, calls),
+                ),
+            ):
+                result = updateManifest.updateByManifest(localDir, updateMode=UpdateMode.MANIFEST)
+            self.assertIsNotNone(result)
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(os.path.exists(obsoletePath))
+            with open(os.path.join(localDir, "specs.json"), "rb") as fh:
+                self.assertEqual(fh.read(), remoteFiles["specs.json"])
+            with open(os.path.join(localDir, "biblio", "biblio-a.data"), "rb") as fh:
+                self.assertEqual(fh.read(), remoteFiles["biblio/biblio-a.data"])
+            self.assertTrue(os.path.isfile(os.path.join(localDir, manifestMod.MANIFEST_FILENAME)))
+
+            # Newer manifest timestamp with identical file hashes skips downloading the tarball.
+            remoteManifest.dt = datetime(2026, 12, 10, 12, 15, tzinfo=timezone.utc)
+            calls = []
+            buf = io.StringIO()
+            with (
+                m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"),
+                mock.patch.object(
+                    updateManifest.requests,
+                    "get",
+                    side_effect=makeFakeGet(str(remoteManifest), goodBytes, calls),
+                ),
+            ):
+                result = updateManifest.updateByManifest(localDir, updateMode=UpdateMode.MANIFEST)
+            self.assertIsNotNone(result)
+            self.assertEqual(calls, [updateManifest.ghPrefix + manifestMod.MANIFEST_FILENAME])
 
     def test_user_config_directory_loading_precedence_and_opt_out(self) -> None:
         from bikeshed import Spec  # noqa: PLC0415

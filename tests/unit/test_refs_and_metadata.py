@@ -4,6 +4,7 @@ import datetime
 import io
 import json
 import os
+import tarfile
 import tempfile
 import unittest
 from collections import defaultdict
@@ -783,21 +784,27 @@ class TestRefSourceAndAnchorGroup(unittest.TestCase):
                 allowedFolders=updateManifest.KNOWN_FOLDERS,
             )
 
-            async def fakeUpdateFiles(localPrefix: str, newPaths: list[str]) -> tuple[list[str], list[str]]:
-                good: list[str] = []
-                for rel in newPaths:
-                    dst = updateManifest.localizePath(localPrefix, rel)
-                    with open(dst, "w", encoding="utf-8") as fh:
-                        fh.write(remotePayloads[rel])
-                    good.append(dst)
-                return good, []
+            archiveBuf = io.BytesIO()
+            with tarfile.open(fileobj=archiveBuf, mode="w:gz") as tar:
+                for rel, content in remotePayloads.items():
+                    data = content.encode("utf-8")
+                    info = tarfile.TarInfo(name=rel)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            archiveBytes = archiveBuf.getvalue()
 
-            fakeResp = mock.Mock()
-            fakeResp.text = str(remoteManifest)
-            with (
-                mock.patch.object(updateManifest.requests, "get", return_value=fakeResp),
-                mock.patch.object(updateManifest, "updateFiles", side_effect=fakeUpdateFiles),
-            ):
+            def fakeGet(url: str, **_kwargs: t.Any) -> mock.Mock:
+                resp = mock.Mock(status_code=200)
+                if url.endswith(manifestMod.MANIFEST_FILENAME):
+                    resp.text = str(remoteManifest)
+                    return resp
+                assert url.endswith(updateManifest.ARCHIVE_FILENAME)
+                resp.iter_content.return_value = [archiveBytes]
+                resp.__enter__ = mock.Mock(return_value=resp)
+                resp.__exit__ = mock.Mock(return_value=False)
+                return resp
+
+            with mock.patch.object(updateManifest.requests, "get", side_effect=fakeGet):
                 resManifest = updateManifest.updateByManifest(migDir, updateMode=UpdateMode.MANIFEST | UpdateMode.FORCE)
             self.assertIsNotNone(resManifest)
             self.assertFalse(os.path.exists(oldAnchorFile))
@@ -905,43 +912,64 @@ class TestMetadataParsersJoinsAndIndent(unittest.TestCase):
         self.assertIs(parsers.boolish("OFF"), False)
         self.assertIsNone(parsers.boolish("maybe"))
 
-        self.assertEqual(parsers.parseLiteralOrNone("K", "none", 1), None)
-        self.assertEqual(parsers.parseLiteralOrNone("K", "value", 1), "value")
-        self.assertEqual(parsers.parseLevel("Level", "none", 1), "")
-        self.assertEqual(parsers.parseLevel("Level", " 2 ", 1), "2")
-        self.assertEqual(parsers.parseSoftBoolean("K", "if needed", 1), "maybe")
-        self.assertEqual(parsers.parseDate("Date", "2026-05-10", 1), datetime.date(2026, 5, 10))
-        self.assertEqual(parsers.parseDateOrDuration("Expires", "P7D", 1), datetime.timedelta(days=7))
-        self.assertIsNone(parsers.parseDateOrDuration("Expires", "never", 1))
-        self.assertEqual(parsers.parseFixedList("K", "FOO", ["foo", "bar"], 1), "foo")
-        self.assertEqual(parsers.parseStringEnum("K", "  RED ", StringEnum("red", "blue"), 1), "red")
+        rep = m.MessagesState(fh=io.StringIO(), printMode="plain", dieOn="nothing")
+        self.assertEqual(parsers.parseLiteralOrNone("K", "none", 1, reporter=rep), None)
+        self.assertEqual(parsers.parseLiteralOrNone("K", "value", 1, reporter=rep), "value")
+        self.assertEqual(parsers.parseLevel("Level", "none", 1, reporter=rep), "")
+        self.assertEqual(parsers.parseLevel("Level", " 2 ", 1, reporter=rep), "2")
+        self.assertEqual(parsers.parseSoftBoolean("K", "if needed", 1, reporter=rep), "maybe")
+        self.assertEqual(parsers.parseDate("Date", "2026-05-10", 1, reporter=rep), datetime.date(2026, 5, 10))
+        self.assertEqual(parsers.parseDateOrDuration("Expires", "P7D", 1, reporter=rep), datetime.timedelta(days=7))
+        self.assertIsNone(parsers.parseDateOrDuration("Expires", "never", 1, reporter=rep))
+        self.assertEqual(parsers.parseFixedList("K", "FOO", ["foo", "bar"], 1, reporter=rep), "foo")
+        self.assertEqual(
+            parsers.parseStringEnum("K", "  RED ", StringEnum("red", "blue"), 1, reporter=rep),
+            "red",
+        )
 
         # parseWarning variants
-        self.assertEqual(parsers.parseWarning("W", "obsolete", 1), ("warning-obsolete",))
-        self.assertEqual(parsers.parseWarning("W", "Replaced By https://x", 1), ("warning-replaced-by", "https://x"))
+        self.assertEqual(parsers.parseWarning("W", "obsolete", 1, reporter=rep), ("warning-obsolete",))
         self.assertEqual(
-            parsers.parseWarning("W", "Commit abc123 https://old replaced by https://new", 1),
+            parsers.parseWarning("W", "Replaced By https://x", 1, reporter=rep),
+            ("warning-replaced-by", "https://x"),
+        )
+        self.assertEqual(
+            parsers.parseWarning("W", "Commit abc123 https://old replaced by https://new", 1, reporter=rep),
             ("warning-commit", "https://new", "abc123", "https://old"),
         )
 
         # Invalid values log errors and return UNSET
         buf = io.StringIO()
-        with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
-            self.assertIs(parsers.parseBoolean("K", "wat", 1), UNSET)
-            self.assertIs(parsers.parseDate("Date", "not-a-date", 1), UNSET)
-            self.assertIs(parsers.parseFixedList("K", "baz", ["foo", "bar"], 1), UNSET)
+        errRep = m.MessagesState(fh=buf, printMode="plain", dieOn="nothing")
+        self.assertIs(parsers.parseBoolean("K", "wat", 1, reporter=errRep), UNSET)
+        self.assertIs(parsers.parseDate("Date", "not-a-date", 1, reporter=errRep), UNSET)
+        self.assertIs(parsers.parseFixedList("K", "baz", ["foo", "bar"], 1, reporter=errRep), UNSET)
         self.assertIn("true/false", buf.getvalue())
         self.assertIn("YYYY-MM-DD", buf.getvalue())
 
     def test_parseBoolishList(self) -> None:
+        rep = m.MessagesState(fh=io.StringIO(), printMode="plain", dieOn="nothing")
         flags = parsers.parseBoolishList(
             "Boilerplate",
             "header yes, footer omit",
             validLabels={"header", "footer"},
             extraValues={"omit": False},
             lineNum=1,
+            reporter=rep,
         )
         self.assertEqual(flags, {"header": True, "footer": False})
+
+    def test_parseIdList_empty_entries(self) -> None:
+        buf = io.StringIO()
+        rep = m.MessagesState(fh=buf, printMode="plain", dieOn="nothing", printOn="everything")
+        # A single trailing comma is ignored silently.
+        self.assertEqual(parsers.parseIdList("Required IDs", "a, b, ", 1, reporter=rep), ["a", "b"])
+        self.assertEqual(parsers.parseIdList("Required IDs", "", 1, reporter=rep), [])
+        self.assertEqual(buf.getvalue(), "")
+        # Leading or mid-list empty entries are dropped with a warning.
+        self.assertEqual(parsers.parseIdList("Required IDs", ", a, , b, ", 4, reporter=rep), ["a", "b"])
+        self.assertEqual(rep.categoryCounts["warning"], 2)
+        self.assertIn("LINE 4:", buf.getvalue())
 
     def test_joins(self) -> None:
         ms = joins.MergeStrategy
@@ -1074,7 +1102,7 @@ class TestReferenceManagerLocalDfns(unittest.TestCase):
             )
             # Re-registering an existing alias for the same element is a no-op; a new alias is added.
             mgr.addLocalDfnTexts(dfnIdlMethod, ["run(x)", "run(x, y)"])
-            self.assertEqual(m.state.categoryCounts["fatal"], 0)
+            self.assertEqual(m.getState().categoryCounts["fatal"], 0)
         self.assertEqual(buf.getvalue(), "")
 
         # Duplicate lowercase-key dfn on a different element reports a fatal error with refKey.
@@ -1082,7 +1110,7 @@ class TestReferenceManagerLocalDfns(unittest.TestCase):
         buf = io.StringIO()
         with m.newMessageState(fh=buf, printMode="plain", dieOn="nothing"):
             mgr.addLocalDfns([dfnDupCss])
-            self.assertEqual(m.state.categoryCounts["fatal"], 1)
+            self.assertEqual(m.getState().categoryCounts["fatal"], 1)
         self.assertIn("Multiple local 'dfn' <dfn>s have the same linking text 'css'.", buf.getvalue())
 
         # Lowercase types are indexed under refKey (lowercased) while preserving adjustKey displayText.

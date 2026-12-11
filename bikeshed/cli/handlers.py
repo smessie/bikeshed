@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
 
 from .. import config, t
@@ -38,26 +39,32 @@ def handleSpec(options: argparse.Namespace, extras: list[str]) -> None:
 
     testing = options.testing
     fileRequester = retrieve.DataFileRequester(fileType="readonly") if testing else None
-    if testing:
-        if options.errorLevel is None:
-            m.state.dieOn = "nothing"
-        if isinstance(m.state.fh, io.TextIOWrapper):
-            m.state.fh.reconfigure(encoding="utf-8", newline="\n")
+    currentState = m.getState()
+    if testing and isinstance(currentState.fh, io.TextIOWrapper):
+        currentState.fh.reconfigure(encoding="utf-8", newline="\n")
+    stateCtx: contextlib.AbstractContextManager[t.Any] = (
+        m.usingMessageState(currentState.replace(dieOn="nothing"))
+        if testing and options.errorLevel is None
+        else contextlib.nullcontext()
+    )
 
     # Avoid ~50ms of cyclic GC pauses during one-shot builds; `Spec.__exit__` breaks DOM/Spec cycles.
     gcWasEnabled = gc.isenabled()
     gc.disable()
     try:
-        with Spec(
-            inputFilename=options.infile,
-            fileRequester=fileRequester,
-            debug=options.debug,
-            debugPrint=options.debugPrint,
-            token=options.ghToken,
-            lineNumbers=options.lineNumbers,
-            testing=testing,
-            buildOptions=BuildOptions.fromCliOptions(options),
-        ) as doc:
+        with (
+            stateCtx,
+            Spec(
+                inputFilename=options.infile,
+                fileRequester=fileRequester,
+                debug=options.debug,
+                debugPrint=options.debugPrint,
+                token=options.ghToken,
+                lineNumbers=options.lineNumbers,
+                testing=testing,
+                buildOptions=BuildOptions.fromCliOptions(options),
+            ) as doc,
+        ):
             if not doc.valid:
                 m.die("Spec is in an invalid state; exitting.")
                 return
@@ -168,25 +175,30 @@ def handleDebug(options: argparse.Namespace, extras: list[str]) -> None:
     from .. import metadata
     from ..Spec import BuildOptions, Spec
 
-    m.state.dieOn = "nothing"
-    m.state.printOn = "fatal"
+    baseState = m.getState()
     if options.printExports:
-        with Spec(inputFilename=options.infile, buildOptions=BuildOptions.fromCliOptions(options)) as doc:
+        with (
+            m.usingMessageState(baseState.replace(dieOn="nothing", printOn="fatal")),
+            Spec(inputFilename=options.infile, buildOptions=BuildOptions.fromCliOptions(options)) as doc,
+        ):
             doc.mdCommandLine = metadata.fromCommandLine(extras)
             doc.preprocess()
             doc.printTargets()
     elif options.refreshData:
         from .. import update
 
-        m.state.printOn = "everything"
-        update.updateReadonlyDataFiles()
-        m.warn("Don't forget to bump the version number!")
+        with m.usingMessageState(baseState.replace(dieOn="nothing", printOn="everything")):
+            update.updateReadonlyDataFiles()
+            m.warn("Don't forget to bump the version number!")
     elif options.printMetadata:
         import json
 
         from .. import printjson
 
-        with Spec(inputFilename=options.infile, buildOptions=BuildOptions.fromCliOptions(options)) as doc:
+        with (
+            m.usingMessageState(baseState.replace(dieOn="nothing", printOn="fatal")),
+            Spec(inputFilename=options.infile, buildOptions=BuildOptions.fromCliOptions(options)) as doc,
+        ):
             doc.mdCommandLine = metadata.fromCommandLine(extras)
             doc.preprocess()
             md = {
@@ -206,9 +218,10 @@ def handleRefs(options: argparse.Namespace, extras: list[str]) -> None:
     from ..refs import ReferenceManager
     from ..Spec import BuildOptions, Spec
 
-    m.state.dieOn = "nothing"
-    m.state.printOn = "nothing"
-    with Spec(inputFilename=options.infile, buildOptions=BuildOptions.fromCliOptions(options)) as doc:
+    with (
+        m.usingMessageState(m.getState().replace(dieOn="nothing", printOn="nothing")),
+        Spec(inputFilename=options.infile, buildOptions=BuildOptions.fromCliOptions(options)) as doc,
+    ):
         standaloneRm: ReferenceManager | None = None
         try:
             if doc.valid:
@@ -228,14 +241,14 @@ def handleRefs(options: argparse.Namespace, extras: list[str]) -> None:
                 latestOnly=options.latestOnly,
                 exact=options.exact,
             )
-            if m.state.printMode == "json":
+            if m.getState().printMode == "json":
                 dumped = json.dumps(refs, indent=2, default=printjson.getjson, ensure_ascii=False)
                 dumped = dumped[1:]  # Remove the opening [ since that's printed by printOpener()
                 m.p(dumped)  # Go straight to m.p() so no formatting happens.
                 sys.exit(0)  # Exit early so printCloser() doesn't run
             else:
-                m.state.printOn = "everything"
-                m.say(printjson.printjson(refs))
+                with m.usingMessageState(m.getState().replace(printOn="everything")):
+                    m.say(printjson.printjson(refs))
         finally:
             if standaloneRm is not None:
                 standaloneRm.close()
@@ -254,18 +267,38 @@ def handleIssuesList(options: argparse.Namespace) -> None:
 
 
 def handleSource(options: argparse.Namespace) -> None:
-    """Execute `bikeshed source` to format source comments (e.g. Big Text banners)."""
-    import kdl
+    """Execute `bikeshed source` to format Big Text comments and/or `dom-tree` datablocks."""
+    from ..fonts import rewrite
 
-    from .. import fonts
+    runBigText = options.bigText
+    runDomTree = options.domTree
+    if not runBigText and not runDomTree:
+        runBigText = True
+        runDomTree = True
 
-    try:
-        fontPath = config.scriptPath("fonts", "smallblocks.bsfont")
-        font = fonts.Font.fromPath(fontPath)
-        fonts.replaceComments(font=font, inputFilename=options.infile, outputFilename=options.outfile)
-    except (OSError, ValueError, kdl.ParseError) as e:
-        m.die(f"Error trying to embiggen text:\n{e}")
+    lines, inputFilename = rewrite.getInputLines(options.infile)
+    if not inputFilename:
         return
+
+    if runBigText:
+        import kdl
+
+        from .. import fonts
+
+        try:
+            fontPath = config.scriptPath("fonts", "smallblocks.bsfont")
+            font = fonts.Font.fromPath(fontPath)
+            lines = rewrite.replaceCommentsInLines(font, lines)
+        except (OSError, ValueError, kdl.ParseError) as e:
+            m.die(f"Error trying to embiggen text:\n{e}")
+            return
+
+    if runDomTree:
+        from ..datablocks.domtree import replaceDomTreesInText
+
+        lines = replaceDomTreesInText("".join(lines)).splitlines(keepends=True)
+
+    rewrite.writeOutputLines(options.outfile, inputFilename, lines)
 
 
 def handleOutline(options: argparse.Namespace) -> None:
@@ -306,12 +339,12 @@ def handleTest(options: argparse.Namespace, extras: list[str]) -> None:
             m.die(f"Could not find executable '{options.binary}'.")
             sys.exit(1)
     md = metadata.fromCommandLine(extras) if not options.binary else None
-    m.state.dieOn = "nothing"
-    if options.rebase:
-        test.rebase(filters, md=md, profile=options.profile)
-    else:
-        result = test.run(filters, md=md, profile=options.profile, binary=options.binary, extraArgs=extras)
-        sys.exit(0 if result else 1)
+    with m.usingMessageState(m.getState().replace(dieOn="nothing")):
+        if options.rebase:
+            test.rebase(filters, md=md, profile=options.profile)
+        else:
+            result = test.run(filters, md=md, profile=options.profile, binary=options.binary, extraArgs=extras)
+            sys.exit(0 if result else 1)
 
 
 def handleProfile(options: argparse.Namespace, extras: list[str], *, cliMain: t.Callable[[], None]) -> None:

@@ -489,8 +489,6 @@ LINE 14997:4: The var 'row-width' (in global scope) is only used once.
 If this is not a typo, please add an ignore='' attribute to the <var>.
 LINE 14998:42: The var 'width' (in global scope) is only used once.
 If this is not a typo, please add an ignore='' attribute to the <var>.
-WARNING: Multiple elements have the same id; deduping, but these IDs may not be stable across revisions:
-  'example-b66302a8': <pre> on line 733:1, <pre> on line 2165:1
 LINE 933:4: Image doesn't exist, so I couldn't determine its width and height: 'images/bach1.png'
 LINE 954:4: Image doesn't exist, so I couldn't determine its width and height: 'images/bach2.png'
 LINE 1457:4: Image doesn't exist, so I couldn't determine its width and height: 'images/doctree.png'
@@ -1278,7 +1276,6 @@ WARNING: Multiple elements have the same id; deduping, but these IDs may not be 
   'property-index': <h2> on line 16098:1, <h2> on line ~16102:1
   'index': <h2> on line 16436:1, <h2> on line ~16438:1
 WARNING: This specification has neither a 'Security Considerations' nor a 'Privacy Considerations' section. Please consider adding both, see https://w3ctag.github.io/security-questionnaire/.
-FATAL ERROR: Required ID '' was not found in the document.
 FATAL ERROR: Required ID 'Emacspeak' was not found in the document.
 FATAL ERROR: Required ID 'status' was not found in the document.
 LINE 1186:18: Unexported dfn for '"MUST"' that's not referenced locally - did you mean to export it?

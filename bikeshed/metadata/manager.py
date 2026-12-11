@@ -49,7 +49,7 @@ class MetadataLayer:
             return self
 
         try:
-            parsedVal = md.parse(md.humanName, val, lineNum=lineNum)
+            parsedVal = md.parse(md.humanName, val, lineNum=lineNum, reporter=m.getState())
         except (ValueError, TypeError, KeyError, IndexError, OSError) as e:
             m.die(f"Error while parsing '{md.humanName}' metadata value:\n  {val}\n{e}")
             return self
@@ -214,9 +214,10 @@ class MetadataManager:
         self.wptDisplay: str = "none"
         self.wptErrors: str = "minimal"
         self.wptPathPrefix: str | None = None
+        self.wptTestSuiteUrl: str | None = None
         self.imgAutoSize: bool = True
 
-        self.otherMetadata: dict[str, list[t.NodeT]] = {}
+        self.otherMetadata: dict[str, list[str]] = {}
 
         self.explicitAttrs: set[str] = set()
 
@@ -261,7 +262,7 @@ class MetadataManager:
             self.indent = doc.indentInfo.size
 
         if self.dieOn:
-            m.state.dieOn = self.dieOn
+            m.getState().dieOn = self.dieOn
 
     def validate(self, doc: t.SpecT) -> bool:
         if doc.doctype.group and doc.doctype.group.name == "BYOS":

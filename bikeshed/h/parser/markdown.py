@@ -502,18 +502,20 @@ def parseMarkdownLink(
     # Cap speculative lookahead at 3 lines so an unclosed `[` doesn't scan the rest of the document.
     startLine = s.line(start)
     nodes: list[ParserNode] = []
-    for i in generateExperimentalNodes(s, linkTextStart, nodes):
-        if s.line(i) - startLine > 3:
+    with m.getState().buffered() as buffered:
+        for i in generateExperimentalNodes(s, linkTextStart, nodes):
+            if s.line(i) - startLine > 3:
+                return Err(start)
+            if s.slice(i, i + 2) == "](":
+                linkTextEnd = i
+                linkDestStart = i + 2
+                break
+            if s[i] == "]":
+                return Err(start)
+        else:
             return Err(start)
-        if s.slice(i, i + 2) == "](":
-            linkTextEnd = i
-            linkDestStart = i + 2
-            break
-        if s[i] == "]":
-            return Err(start)
-    else:
-        return Err(start)
     # Now that we've seen the ](, we're committed.
+    buffered.flush()
     s.observeShorthandOpen(startTag, (startingSigil, endingSigil))
     s.observeNodes(nodes)
     virtualEndTags = s.observeShorthandClose(linkTextEnd, startTag, (startingSigil, endingSigil))
@@ -616,7 +618,7 @@ def _parseMarkdownLinkEscapeOrCharRef(s: Stream, start: int) -> ResultT[str]:
     if s.config.markdownEscapes and s[start] == "\\":
         return parseMarkdownEscape(s, start)
     if s[start] == "&":
-        ch, nextI, _ = parseCharRef(s, start, context=CharRefContext.Attr)
+        ch, nextI, _ = parseCharRef(s, start, context=CharRefContext.Attr, reporter=m.getState())
         if ch is not None:
             return Ok(ch.text if isinstance(ch, SafeText) else ch, nextI)
     return Err(start)
